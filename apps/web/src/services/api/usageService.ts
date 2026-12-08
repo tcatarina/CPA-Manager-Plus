@@ -1055,6 +1055,7 @@ export interface MonitoringAnalyticsInclude {
   hourly_distribution?: boolean;
   model_share?: boolean;
   channel_share?: boolean;
+  provider_stats?: boolean;
   model_stats?: boolean;
   failure_sources?: boolean;
   account_stats?: boolean;
@@ -1651,6 +1652,28 @@ export interface MonitoringAnalyticsChannelShareRow {
   average_latency_ms: number | null;
 }
 
+export interface MonitoringAnalyticsProviderStatRow {
+  provider: string;
+  calls: number;
+  success_calls: number;
+  failure_calls: number;
+  success_rate: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cache_hit_tokens?: number;
+  cache_hit_input_tokens?: number;
+  cache_hit_rate?: number;
+  total_tokens: number;
+  cost: number;
+  average_latency_ms: number | null;
+  latency_samples?: number;
+  last_seen_ms?: number;
+  models?: MonitoringAnalyticsAccountModelStatRow[];
+}
+
 export interface MonitoringAnalyticsFailureSourceRow {
   source?: string;
   source_hash: string;
@@ -2155,6 +2178,7 @@ export interface MonitoringAnalyticsResponse {
   model_share?: MonitoringAnalyticsModelShareRow[];
   model_stats?: MonitoringAnalyticsModelStat[];
   channel_share?: MonitoringAnalyticsChannelShareRow[];
+  provider_stats?: MonitoringAnalyticsProviderStatRow[];
   failure_sources?: MonitoringAnalyticsFailureSourceRow[];
   account_stats?: MonitoringAnalyticsAccountStatRow[];
   credential_stats?: MonitoringAnalyticsCredentialStatRow[];

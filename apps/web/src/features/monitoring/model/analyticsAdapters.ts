@@ -315,6 +315,19 @@ const addFilterValueConstraint = (
   return constrained.length > 0 ? constrained : [NO_MATCH_FILTER_VALUE];
 };
 
+const addProviderFilterConstraint = (
+  current: string[] | undefined,
+  value: string
+): string[] => {
+  const trimmed = value.trim();
+  if (!current || current.length === 0) {
+    return trimmed ? [trimmed] : [];
+  }
+  const normalizedValue = normalizeFilterText(trimmed);
+  const constrained = current.filter((item) => normalizeFilterText(item) === normalizedValue);
+  return constrained.length > 0 ? constrained : [NO_MATCH_FILTER_VALUE];
+};
+
 export const buildAnalyticsFilters = (
   scopeFilters: MonitoringScopeFilters | undefined,
   authMetaMap: Map<string, MonitoringAuthMeta>,
@@ -399,15 +412,10 @@ export const buildAnalyticsFilters = (
     }
   }
   if (isActiveFilterValue(scopeFilters.provider)) {
-    const provider = scopeFilters.provider!.trim();
-    const normalizedProvider = normalizeFilterText(provider);
-    const providerAuthIndices = Array.from(authMetaMap.entries())
-      .filter(([, meta]) => normalizeFilterText(meta.provider) === normalizedProvider)
-      .map(([authIndex]) => authIndex);
-    authIndices = addAuthIndexConstraint(authIndices, providerAuthIndices);
-    if (providerAuthIndices.length === 0) {
-      filters.providers = [provider];
-    }
+    filters.providers = addProviderFilterConstraint(
+      filters.providers,
+      scopeFilters.provider!.trim()
+    );
   }
   if (isActiveFilterValue(scopeFilters.channel)) {
     const channel = scopeFilters.channel!.trim();
@@ -415,8 +423,8 @@ export const buildAnalyticsFilters = (
       .filter((item) => item.name === channel)
       .flatMap((item) => item.authIndices);
     authIndices = addAuthIndexConstraint(authIndices, channelAuthIndices);
-    if (channelAuthIndices.length === 0 && !filters.providers?.includes(channel)) {
-      filters.providers = [...(filters.providers || []), channel];
+    if (channelAuthIndices.length === 0) {
+      filters.providers = addProviderFilterConstraint(filters.providers, channel);
     }
   }
   if (authIndices) {

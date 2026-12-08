@@ -204,14 +204,8 @@ func addProviderEventCondition(values []string, prefix string, conditions *[]str
 		return
 	}
 	encoded := encodeJSONFilterValues(normalized)
-	providerConditions := []string{
-		"lower(coalesce(" + prefix + "provider, '')) in (select value from json_each(?))",
-		"lower(coalesce(" + prefix + "auth_provider_snapshot, '')) in (select value from json_each(?))",
-	}
-	*conditions = append(*conditions, "("+strings.Join(providerConditions, " or ")+")")
-	for range providerConditions {
-		*args = append(*args, encoded)
-	}
+	*conditions = append(*conditions, "lower(trim(coalesce(nullif(trim("+prefix+"auth_provider_snapshot), ''), "+prefix+"provider, ''))) in (select value from json_each(?))")
+	*args = append(*args, encoded)
 }
 
 func addAccountEventCondition(values []string, prefix string, conditions *[]string, args *[]any) {

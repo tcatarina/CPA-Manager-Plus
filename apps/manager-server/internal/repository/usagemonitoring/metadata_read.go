@@ -344,8 +344,8 @@ func buildFilterSelectorValues(grouped map[selectorKey]*selectorRow) FilterSelec
 	}
 	sort.Slice(accountValues, func(i, j int) bool {
 		left, right := accountValues[i], accountValues[j]
-		return strings.Join([]string{left.AccountSnapshot, left.AuthLabelSnapshot, left.Source, left.AuthIndex, left.SourceHash}, "\x00") <
-			strings.Join([]string{right.AccountSnapshot, right.AuthLabelSnapshot, right.Source, right.AuthIndex, right.SourceHash}, "\x00")
+		return strings.Join([]string{left.AccountSnapshot, left.AuthLabelSnapshot, left.Source, left.AuthIndex, left.SourceHash, left.AuthProviderSnapshot}, "\x00") <
+			strings.Join([]string{right.AccountSnapshot, right.AuthLabelSnapshot, right.Source, right.AuthIndex, right.SourceHash, right.AuthProviderSnapshot}, "\x00")
 	})
 	apiKeyValues := make([]APIKeySelectorValue, 0, len(apiKeySelectors))
 	for _, value := range apiKeySelectors {

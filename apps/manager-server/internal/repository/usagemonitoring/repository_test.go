@@ -2497,3 +2497,197 @@ func TestUsageMonitoringUnknownFailureName(t *testing.T) {
 		t.Fatal("unknown rollup name unexpectedly accepted")
 	}
 }
+
+func TestUsageMonitoringProviderFilterUsesSnapshotFirstPrecedence(t *testing.T) {
+	_, db := newMonitoringRepositoryStore(t)
+	ctx := context.Background()
+	day0 := time.Date(2026, 6, 12, 0, 0, 0, 0, time.UTC).UnixMilli()
+	fromMS := day0
+	toMS := day0 + testDayMS
+
+	overridden := monitoringRepositoryEvent(
+		"provider-overridden",
+		day0+time.Hour.Milliseconds(),
+		"gpt-a",
+		"key-a",
+		"alice@example.com",
+		"auth-a",
+		"source-a",
+		false,
+		10,
+		5,
+		100,
+	)
+	overridden.Provider = "antigravity"
+	overridden.AuthProviderSnapshot = "Codex"
+
+	fallbackOnly := monitoringRepositoryEvent(
+		"provider-fallback",
+		day0+2*time.Hour.Milliseconds(),
+		"gpt-a",
+		"key-a",
+		"alice@example.com",
+		"auth-a",
+		"source-a",
+		false,
+		20,
+		10,
+		200,
+	)
+	fallbackOnly.Provider = "antigravity"
+	fallbackOnly.AuthProviderSnapshot = ""
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{overridden, fallbackOnly}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+	catchUpMonitoringRepository(t, ctx, db)
+
+	assertMonitoringReadersMatchRaw(t, ctx, db, store.AnalyticsFilter{
+		FromMS:        fromMS,
+		ToMS:          toMS,
+		Providers:     []string{"codex"},
+		IncludeFailed: true,
+	})
+	assertMonitoringReadersMatchRaw(t, ctx, db, store.AnalyticsFilter{
+		FromMS:        fromMS,
+		ToMS:          toMS,
+		Providers:     []string{"antigravity"},
+		IncludeFailed: true,
+	})
+	assertProjectionCoreReadersMatchRaw(t, ctx, db, store.AnalyticsFilter{
+		FromMS:        fromMS,
+		ToMS:          toMS,
+		Providers:     []string{"codex"},
+		IncludeFailed: true,
+	})
+	assertProjectionCoreReadersMatchRaw(t, ctx, db, store.AnalyticsFilter{
+		FromMS:        fromMS,
+		ToMS:          toMS,
+		Providers:     []string{"antigravity"},
+		IncludeFailed: true,
+	})
+
+	codexPage, _, available, err := db.UsageMonitoring.LoadEventsPage(ctx, store.AnalyticsFilter{
+		FromMS:        fromMS,
+		ToMS:          toMS,
+		Providers:     []string{"codex"},
+		IncludeFailed: true,
+	}, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("codex events page: %v", err)
+	}
+	if !available || len(codexPage.Items) != 1 || codexPage.Items[0].EventHash != canonicalMonitoringEventHash("provider-overridden") {
+		t.Fatalf("codex events page available=%v items=%#v", available, codexPage.Items)
+	}
+
+	agPage, _, available, err := db.UsageMonitoring.LoadEventsPage(ctx, store.AnalyticsFilter{
+		FromMS:        fromMS,
+		ToMS:          toMS,
+		Providers:     []string{"antigravity"},
+		IncludeFailed: true,
+	}, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("antigravity events page: %v", err)
+	}
+	if !available || len(agPage.Items) != 1 || agPage.Items[0].EventHash != canonicalMonitoringEventHash("provider-fallback") {
+		t.Fatalf("antigravity events page available=%v items=%#v", available, agPage.Items)
+	}
+}
+
+func TestUsageMonitoringWhitespaceProviderSnapshotFallsBackToProvider(t *testing.T) {
+	_, db := newMonitoringRepositoryStore(t)
+	ctx := context.Background()
+	day0 := time.Date(2026, 6, 13, 0, 0, 0, 0, time.UTC).UnixMilli()
+	fromMS := day0
+	toMS := day0 + testDayMS
+
+	whitespaceSnapshot := monitoringRepositoryEvent(
+		"provider-whitespace",
+		day0+time.Hour.Milliseconds(),
+		"gpt-a",
+		"key-a",
+		"alice@example.com",
+		"auth-a",
+		"source-a",
+		false,
+		10,
+		5,
+		100,
+	)
+	whitespaceSnapshot.Provider = "codex"
+	whitespaceSnapshot.AuthProviderSnapshot = "   "
+
+	otherProvider := monitoringRepositoryEvent(
+		"provider-other",
+		day0+2*time.Hour.Milliseconds(),
+		"gpt-a",
+		"key-b",
+		"bob@example.com",
+		"auth-b",
+		"source-b",
+		false,
+		20,
+		10,
+		200,
+	)
+	otherProvider.Provider = "antigravity"
+	otherProvider.AuthProviderSnapshot = "antigravity"
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{whitespaceSnapshot, otherProvider}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+	catchUpMonitoringRepository(t, ctx, db)
+
+	codexFilter := store.AnalyticsFilter{
+		FromMS:        fromMS,
+		ToMS:          toMS,
+		Providers:     []string{"codex"},
+		IncludeFailed: true,
+	}
+	rawAccounts, err := db.AccountModelStatsWithFilter(ctx, codexFilter)
+	if err != nil {
+		t.Fatalf("raw codex accounts: %v", err)
+	}
+	rolledAccounts, _, available, err := db.UsageMonitoringAccountStats(ctx, codexFilter)
+	if err != nil {
+		t.Fatalf("rollup codex accounts: %v", err)
+	}
+	if !available || len(rawAccounts) != 1 || rawAccounts[0].AuthProviderSnapshot != "codex" || !reflect.DeepEqual(rolledAccounts, rawAccounts) {
+		t.Fatalf("codex account stats available=%v rolled=%#v raw=%#v", available, rolledAccounts, rawAccounts)
+	}
+
+	rawAgg, err := db.AggregateWithFilter(ctx, codexFilter)
+	if err != nil {
+		t.Fatalf("raw codex aggregate: %v", err)
+	}
+	rolledAgg, _, available, err := db.UsageMonitoringAggregate(ctx, codexFilter)
+	if err != nil {
+		t.Fatalf("rollup codex aggregate: %v", err)
+	}
+	if !available || rawAgg.TotalCalls != 1 || !reflect.DeepEqual(rolledAgg, rawAgg) {
+		t.Fatalf("codex aggregate available=%v rolled=%#v raw=%#v", available, rolledAgg, rawAgg)
+	}
+
+	// Verify projection-only partial day window also resolves "   " to "codex".
+	partialFilter := store.AnalyticsFilter{
+		FromMS:        day0 + 30*time.Minute.Milliseconds(),
+		ToMS:          day0 + 90*time.Minute.Milliseconds(),
+		Providers:     []string{"codex"},
+		IncludeFailed: true,
+	}
+	projAccounts, _, available, err := db.UsageMonitoringAccountStats(ctx, partialFilter)
+	if err != nil {
+		t.Fatalf("projection codex accounts: %v", err)
+	}
+	if !available || !reflect.DeepEqual(projAccounts, rawAccounts) {
+		t.Fatalf("projection codex accounts available=%v proj=%#v raw=%#v", available, projAccounts, rawAccounts)
+	}
+
+	codexPage, _, available, err := db.UsageMonitoring.LoadEventsPage(ctx, codexFilter, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("codex events page: %v", err)
+	}
+	if !available || len(codexPage.Items) != 1 || codexPage.Items[0].EventHash != canonicalMonitoringEventHash("provider-whitespace") {
+		t.Fatalf("codex events page available=%v items=%#v", available, codexPage.Items)
+	}
+}

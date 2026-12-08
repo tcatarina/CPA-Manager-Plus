@@ -300,17 +300,47 @@ describe('buildAnalyticsFilters', () => {
     });
   });
 
-  it('falls back to provider filters when auth metadata cannot resolve a provider', () => {
-    const filters = buildAnalyticsFilters(
-      {
-        provider: 'legacy-provider',
-      },
-      new Map(),
-      []
-    );
+  it('passes scopeFilters.provider directly without expanding through authMetaMap', () => {
+    const sharedAuthMetaMap = new Map([
+      [
+        'shared-auth',
+        {
+          authIndex: 'shared-auth',
+          label: 'Shared Auth',
+          account: 'shared@example.com',
+          provider: 'codex',
+          status: 'active',
+          disabled: false,
+          unavailable: false,
+          runtimeOnly: false,
+          planType: 'pro',
+          updatedAt: '',
+        },
+      ],
+    ]);
 
-    expect(filters).toEqual({
+    expect(
+      buildAnalyticsFilters(
+        {
+          provider: 'legacy-provider',
+        },
+        new Map(),
+        []
+      )
+    ).toEqual({
       providers: ['legacy-provider'],
+    });
+
+    expect(
+      buildAnalyticsFilters(
+        {
+          provider: 'codex',
+        },
+        sharedAuthMetaMap,
+        []
+      )
+    ).toEqual({
+      providers: ['codex'],
     });
   });
 
@@ -429,6 +459,79 @@ describe('buildAnalyticsFilters', () => {
     const filters = buildAnalyticsFilters({ account: 'account:legacy@example.com' }, authMetaMap, []);
 
     expect(filters.auth_indices).toEqual(['auth-1']);
+  });
+
+  it('intersects account-provider provider with explicit scopeFilters.provider', () => {
+    const codexFilter = buildMonitoringAccountFilterValue({
+      provider: 'codex',
+      account: 'same@example.com',
+    });
+
+    expect(
+      buildAnalyticsFilters(
+        { account: codexFilter, provider: 'Codex' },
+        new Map(),
+        []
+      )
+    ).toEqual({
+      accounts: ['same@example.com'],
+      providers: ['codex'],
+    });
+
+    expect(
+      buildAnalyticsFilters(
+        { account: codexFilter, provider: 'antigravity' },
+        new Map(),
+        []
+      )
+    ).toEqual({
+      accounts: ['same@example.com'],
+      providers: ['__no_matching_filter_value__'],
+    });
+  });
+
+  it('intersects provider with unresolved channel case-insensitively without widening or duplicating', () => {
+    expect(
+      buildAnalyticsFilters(
+        { provider: 'Codex', channel: 'codex' },
+        new Map(),
+        []
+      )
+    ).toEqual({
+      providers: ['Codex'],
+    });
+
+    expect(
+      buildAnalyticsFilters(
+        { provider: 'Codex', channel: 'antigravity' },
+        new Map(),
+        []
+      )
+    ).toEqual({
+      providers: ['__no_matching_filter_value__'],
+    });
+  });
+
+  it('preserves NO_MATCH when unresolved channel follows a disjoint account-provider and provider intersection', () => {
+    const codexFilter = buildMonitoringAccountFilterValue({
+      provider: 'codex',
+      account: 'same@example.com',
+    });
+
+    expect(
+      buildAnalyticsFilters(
+        {
+          account: codexFilter,
+          provider: 'antigravity',
+          channel: 'codex',
+        },
+        new Map(),
+        []
+      )
+    ).toEqual({
+      accounts: ['same@example.com'],
+      providers: ['__no_matching_filter_value__'],
+    });
   });
 });
 

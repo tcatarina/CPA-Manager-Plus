@@ -10,6 +10,7 @@ import {
 import type {
   MonitoringAnalyticsApiKeyStatRow,
   MonitoringAnalyticsCoverage,
+  MonitoringAnalyticsProviderStatRow,
   MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
 import { useUsageAnalytics } from './useUsageAnalytics';
@@ -95,6 +96,7 @@ describe('useUsageAnalytics request orchestration', () => {
   let apiKeyTimelineAvailable = true;
   let mainTimelineBucketCalls = 5;
   let apiKeyStats: MonitoringAnalyticsApiKeyStatRow[] = [createApiKeyStatRow()];
+  let providerStats: MonitoringAnalyticsProviderStatRow[] | undefined;
   const mainRefresh = vi.fn();
   const selectorRefresh = vi.fn();
   const auxiliaryRefresh = vi.fn();
@@ -152,6 +154,7 @@ describe('useUsageAnalytics request orchestration', () => {
               },
             ],
             api_key_stats: apiKeyStats,
+            ...(providerStats ? { provider_stats: providerStats } : {}),
           }
         : emptyAnalyticsResponse;
     return {
@@ -242,6 +245,7 @@ describe('useUsageAnalytics request orchestration', () => {
     apiKeyTimelineAvailable = true;
     mainTimelineBucketCalls = 5;
     apiKeyStats = [createApiKeyStatRow()];
+    providerStats = undefined;
     latestResult = null;
     mainRefresh.mockReset();
     selectorRefresh.mockReset();
@@ -286,6 +290,7 @@ describe('useUsageAnalytics request orchestration', () => {
       timeline: true,
       model_stats: true,
       channel_share: true,
+      provider_stats: true,
       api_key_stats: true,
       anomaly_points: true,
       granularity: 'hour',
@@ -649,5 +654,144 @@ describe('useUsageAnalytics request orchestration', () => {
     await act(async () => { latestResult!.setSelectedCredentialId('credential-b.json'); });
     expect(latestResult!.credentialTrendLoaded).toBe(false);
     expect(latestResult!.heatmapDateLoaded).toBe(false);
+  });
+
+  it('wires provider_stats into providerRows and providerModel matrix without leaking apiKeyRows models', async () => {
+    apiKeyStats = [
+      createApiKeyStatRow({
+        id: 'shared-key',
+        api_key_hash: 'shared-key',
+        auth_provider_snapshot: 'antigravity',
+        calls: 2,
+        success_calls: 2,
+        cost: 10,
+        models: [
+          {
+            model: 'gpt6-astra',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 800,
+            output_tokens: 100,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 900,
+            cost: 9,
+            last_seen_ms: 1,
+          },
+          {
+            model: 'gemini',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 80,
+            output_tokens: 20,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 100,
+            cost: 1,
+            last_seen_ms: 1,
+          },
+        ],
+      }),
+    ];
+    providerStats = [
+      {
+        provider: 'antigravity',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 80,
+        output_tokens: 20,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 100,
+        cost: 1,
+        average_latency_ms: 100,
+        models: [
+          {
+            model: 'gemini',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 80,
+            output_tokens: 20,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 100,
+            cost: 1,
+            last_seen_ms: 1,
+          },
+        ],
+      },
+      {
+        provider: 'codex',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 800,
+        output_tokens: 100,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 900,
+        cost: 9,
+        average_latency_ms: 200,
+        models: [
+          {
+            model: 'gpt6-astra',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 800,
+            output_tokens: 100,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 900,
+            cost: 9,
+            last_seen_ms: 1,
+          },
+        ],
+      },
+    ];
+
+    await renderHook();
+    await act(async () => {
+      latestResult?.setMatrixDimension('providerModel');
+      latestResult?.setMatrixMetric('estimatedCost');
+      await Promise.resolve();
+    });
+
+    const byProvider = new Map(
+      (latestResult?.providerRows ?? []).map((row) => [row.label, row])
+    );
+    expect(byProvider.get('antigravity')?.models.map((model) => model.model)).toEqual(['gemini']);
+    expect(byProvider.get('codex')?.models.map((model) => model.model)).toEqual(['gpt6-astra']);
+    expect(
+      latestResult?.matrix.cells.find(
+        (cell) => cell.rowLabel === 'antigravity' && cell.columnLabel === 'gpt6-astra'
+      )
+    ).toBeUndefined();
+    expect(
+      latestResult?.matrix.cells.find(
+        (cell) => cell.rowLabel === 'antigravity' && cell.columnLabel === 'gemini'
+      )?.value
+    ).toBe(1);
+    expect(
+      latestResult?.matrix.cells.find(
+        (cell) => cell.rowLabel === 'codex' && cell.columnLabel === 'gpt6-astra'
+      )?.value
+    ).toBe(9);
   });
 });

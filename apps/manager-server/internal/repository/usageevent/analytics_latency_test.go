@@ -296,3 +296,96 @@ func rawLatencyPercentiles(events []usage.Event, filter AnalyticsFilter, granula
 	}
 	return result
 }
+
+func TestProviderFilterSnapshotFirstAndChannelStatsSeparation(t *testing.T) {
+	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	base := time.Date(2026, time.March, 2, 10, 0, 0, 0, time.UTC)
+	lat100 := int64(100)
+	lat300 := int64(300)
+	events := []usage.Event{
+		{
+			EventHash:            canonicalTestHash("snap-wins"),
+			TimestampMS:          base.UnixMilli(),
+			Timestamp:            base.Format(time.RFC3339Nano),
+			Model:                "gpt-a",
+			AuthIndex:            "auth-shared",
+			Provider:             "z-provider",
+			AuthProviderSnapshot: "a-snapshot",
+			LatencyMS:            &lat100,
+			CreatedAtMS:          base.UnixMilli(),
+		},
+		{
+			EventHash:            canonicalTestHash("fallback-1"),
+			TimestampMS:          base.Add(time.Minute).UnixMilli(),
+			Timestamp:            base.Add(time.Minute).Format(time.RFC3339Nano),
+			Model:                "gpt-a",
+			AuthIndex:            "auth-shared",
+			Provider:             "z-provider",
+			AuthProviderSnapshot: "",
+			LatencyMS:            &lat300,
+			CreatedAtMS:          base.Add(time.Minute).UnixMilli(),
+		},
+		{
+			EventHash:            canonicalTestHash("fallback-2"),
+			TimestampMS:          base.Add(2 * time.Minute).UnixMilli(),
+			Timestamp:            base.Add(2 * time.Minute).Format(time.RFC3339Nano),
+			Model:                "gpt-a",
+			AuthIndex:            "auth-shared",
+			Provider:             "z-provider",
+			AuthProviderSnapshot: "",
+			LatencyMS:            &lat300,
+			CreatedAtMS:          base.Add(2 * time.Minute).UnixMilli(),
+		},
+	}
+	repo := New(db)
+	if _, err := repo.InsertBatch(ctx, events); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	filter := AnalyticsFilter{
+		FromMS:        base.UnixMilli(),
+		ToMS:          base.Add(time.Hour).UnixMilli(),
+		IncludeFailed: true,
+	}
+	legacyStats, err := repo.ChannelModelStatsWithFilter(ctx, filter)
+	if err != nil {
+		t.Fatalf("legacy channel stats: %v", err)
+	}
+	if len(legacyStats) != 1 || legacyStats[0].AuthProviderSnapshot != "a-snapshot" || legacyStats[0].Calls != 3 {
+		t.Fatalf("legacy channel stats = %#v, want 1 row with a-snapshot and 3 calls", legacyStats)
+	}
+
+	splitStats, err := repo.ChannelProviderModelStatsWithFilter(ctx, filter)
+	if err != nil {
+		t.Fatalf("channel provider stats: %v", err)
+	}
+	if len(splitStats) != 2 {
+		t.Fatalf("channel provider stats = %#v, want 2 split provider rows", splitStats)
+	}
+
+	snapFilter := filter
+	snapFilter.Providers = []string{"a-snapshot"}
+	snapPage, err := repo.EventsPageWithFilter(ctx, snapFilter, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("snapshot provider page: %v", err)
+	}
+	if len(snapPage.Items) != 1 || snapPage.Items[0].EventHash != canonicalTestHash("snap-wins") {
+		t.Fatalf("snapshot provider page = %#v", snapPage.Items)
+	}
+
+	fallbackFilter := filter
+	fallbackFilter.Providers = []string{"z-provider"}
+	fallbackPage, err := repo.EventsPageWithFilter(ctx, fallbackFilter, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("fallback provider page: %v", err)
+	}
+	if len(fallbackPage.Items) != 2 {
+		t.Fatalf("fallback provider page = %#v, want 2 items (snap-wins excluded)", fallbackPage.Items)
+	}
+}
