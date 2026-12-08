@@ -824,10 +824,14 @@ func (r *Repository) beginStage(ctx context.Context, runID string, stage string,
 	if _, err := tx.ExecContext(ctx, statement, stage, nowMS, progressPhase, progressCurrent, progressTotal, progressUnit, nowMS, nowMS, runID); err != nil {
 		return Run{}, err
 	}
+	updatedRun, err := runQuery(ctx, tx, runID)
+	if err != nil {
+		return Run{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Run{}, err
 	}
-	return r.Run(ctx, runID)
+	return updatedRun, nil
 }
 
 // SetProgress updates only telemetry. A stale callback cannot cross a status boundary.
@@ -1707,7 +1711,11 @@ func validateCoverage(ctx context.Context, tx *sql.Tx, run Run) error {
 	if err != nil {
 		return err
 	}
-	if err := validateHourlyAggregateCoverage(run, aggregateState); err != nil {
+	migrationState, err := loadCacheAccountingMigrationCoverageState(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := validateHourlyAggregateCoverage(run, aggregateState, migrationState); err != nil {
 		return err
 	}
 	var archivedRefCount, deletedRefCount, identityCoverageCount int64
@@ -1804,6 +1812,41 @@ func loadHourlyAggregateCoverageState(ctx context.Context, tx *sql.Tx) (hourlyAg
 	return state, nil
 }
 
+type cacheAccountingMigrationCoverageState struct {
+	Exists            bool
+	Status            string
+	StartedAtMS       int64
+	TargetEventID     int64
+	AggregateRevision string
+}
+
+func loadCacheAccountingMigrationCoverageState(
+	ctx context.Context,
+	tx *sql.Tx,
+) (cacheAccountingMigrationCoverageState, error) {
+	var state cacheAccountingMigrationCoverageState
+	var startedAtMS sql.NullInt64
+	var aggregateRevision sql.NullString
+	err := tx.QueryRowContext(ctx, `select
+		m.status, m.started_at_ms, m.target_event_id,
+		(select value from settings where key = ?)
+		from usage_data_migrations m
+		where m.name = ?`,
+		datamigration.UsageCacheAccountingAggregateRevisionKey,
+		datamigration.UsageCacheAccountingMigrationName,
+	).Scan(&state.Status, &startedAtMS, &state.TargetEventID, &aggregateRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return cacheAccountingMigrationCoverageState{}, nil
+	}
+	if err != nil {
+		return cacheAccountingMigrationCoverageState{}, err
+	}
+	state.Exists = true
+	state.StartedAtMS = startedAtMS.Int64
+	state.AggregateRevision = aggregateRevision.String
+	return state, nil
+}
+
 func archiveSafeCoverageStatus(status string) bool {
 	switch status {
 	case derivedStatusReady, "catching_up":
@@ -1813,22 +1856,42 @@ func archiveSafeCoverageStatus(status string) bool {
 	}
 }
 
-func validateHourlyAggregateCoverage(run Run, state hourlyAggregateCoverageState) error {
-	if state.SchemaVersion != usageaggregate.SchemaVersion ||
-		!usageaggregate.IsCurrentStructureRevision(state.StructureRevision) ||
-		!archiveSafeCoverageStatus(state.Status) ||
-		state.CoverageEventID < run.TargetEventID {
-		return fmt.Errorf(
-			"%w: hourly aggregate coverage=%d target=%d schema=%d revision=%q status=%s",
-			ErrCoverageIncomplete,
-			state.CoverageEventID,
-			run.TargetEventID,
-			state.SchemaVersion,
-			state.StructureRevision,
-			state.Status,
-		)
+func validateHourlyAggregateCoverage(
+	run Run,
+	state hourlyAggregateCoverageState,
+	migration cacheAccountingMigrationCoverageState,
+) error {
+	var reason string
+	switch {
+	case state.SchemaVersion != usageaggregate.SchemaVersion:
+		reason = fmt.Sprintf("incompatible schema version (expected=%d)", usageaggregate.SchemaVersion)
+	case !usageaggregate.IsCurrentStructureRevisionWithMigration(
+		state.StructureRevision,
+		usageaggregate.CacheAccountingMigrationContext{
+			Completed:                  migration.Exists && migration.Status == datamigration.StatusCompleted,
+			PersistedAggregateRevision: migration.AggregateRevision,
+			StartedAtMS:                migration.StartedAtMS,
+			TargetEventID:              migration.TargetEventID,
+		},
+	):
+		reason = "incompatible structure revision"
+	case !archiveSafeCoverageStatus(state.Status):
+		reason = "status is not archive-ready"
+	case state.CoverageEventID < run.TargetEventID:
+		reason = "coverage watermark below run target"
+	default:
+		return nil
 	}
-	return nil
+	return fmt.Errorf(
+		"%w: hourly aggregate %s (coverage=%d target=%d schema=%d revision=%q status=%s)",
+		ErrCoverageIncomplete,
+		reason,
+		state.CoverageEventID,
+		run.TargetEventID,
+		state.SchemaVersion,
+		state.StructureRevision,
+		state.Status,
+	)
 }
 
 func validateCurrentDeleteReadiness(
@@ -1840,26 +1903,22 @@ func validateCurrentDeleteReadiness(
 	if err != nil {
 		return hourlyAggregateCoverageState{}, err
 	}
-	if err := validateHourlyAggregateCoverage(run, aggregateState); err != nil {
-		return hourlyAggregateCoverageState{}, err
-	}
-
-	var migrationStatus string
-	err = tx.QueryRowContext(ctx, `select status from usage_data_migrations where name = ?`,
-		datamigration.UsageCacheAccountingMigrationName,
-	).Scan(&migrationStatus)
-	if errors.Is(err, sql.ErrNoRows) {
-		return hourlyAggregateCoverageState{}, fmt.Errorf("%w: accounting migration state is missing", ErrCoverageIncomplete)
-	}
+	migrationState, err := loadCacheAccountingMigrationCoverageState(ctx, tx)
 	if err != nil {
 		return hourlyAggregateCoverageState{}, err
 	}
-	if migrationStatus != datamigration.StatusCompleted {
+	if !migrationState.Exists {
+		return hourlyAggregateCoverageState{}, fmt.Errorf("%w: accounting migration state is missing", ErrCoverageIncomplete)
+	}
+	if migrationState.Status != datamigration.StatusCompleted {
 		return hourlyAggregateCoverageState{}, fmt.Errorf(
 			"%w: accounting migration status=%s",
 			ErrCoverageIncomplete,
-			migrationStatus,
+			migrationState.Status,
 		)
+	}
+	if err := validateHourlyAggregateCoverage(run, aggregateState, migrationState); err != nil {
+		return hourlyAggregateCoverageState{}, err
 	}
 
 	pricingRevision, err := usagepricing.StructureRevision(ctx, tx)

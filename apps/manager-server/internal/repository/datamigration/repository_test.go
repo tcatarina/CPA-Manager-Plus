@@ -3,9 +3,11 @@ package datamigration
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1720,3 +1722,325 @@ func TestUsageCacheAccountingSemanticsRevision3RejectsCanonicalTokenMismatch(t *
 	assertRevision(t, db, "3")
 }
 
+func TestUsageCacheAccountingAggregateRevisionPersistedAcrossNoOpRediscovery(t *testing.T) {
+	db := openMigrationTestDB(t)
+	ctx := context.Background()
+
+	// Pass 1: mutating pass for a legacy Anthropic event.
+	insertLegacyUsageEvent(t, db, "legacy-anthropic-pass1", "anthropic", "", "claude-sonnet", 100, 30, 20, 10, 0, "")
+	markMigrationDiscovering(t, db)
+
+	repo := New(db)
+	pass1Discovered, err := repo.DiscoverUsageCacheAccounting(ctx)
+	if err != nil {
+		t.Fatalf("discover pass 1: %v", err)
+	}
+	if pass1Discovered.Status != StatusPending || pass1Discovered.TargetEventID != 1 {
+		t.Fatalf("pass 1 discovered = %#v, want pending target=1", pass1Discovered)
+	}
+	runUsageCacheAccountingToCompletion(t, repo, 10)
+
+	pass1State, found, err := repo.UsageCacheAccountingState(ctx)
+	if err != nil || !found {
+		t.Fatalf("pass 1 state: found=%v err=%v", found, err)
+	}
+	wantPass1Rev := usageaggregaterepo.StructureRevision + usageaggregaterepo.CacheAccountingV2RevisionMarker(
+		pass1State.StartedAtMS,
+		pass1State.TargetEventID,
+	)
+	if pass1State.AggregateRevision != wantPass1Rev {
+		t.Fatalf("pass 1 AggregateRevision = %q, want %q", pass1State.AggregateRevision, wantPass1Rev)
+	}
+	var storedSetting string
+	if err := db.QueryRow(`select value from settings where key = ?`, UsageCacheAccountingAggregateRevisionKey).Scan(&storedSetting); err != nil {
+		t.Fatalf("read persisted aggregate revision setting: %v", err)
+	}
+	if storedSetting != wantPass1Rev {
+		t.Fatalf("settings[%s] = %q, want %q", UsageCacheAccountingAggregateRevisionKey, storedSetting, wantPass1Rev)
+	}
+	encodedState, err := json.Marshal(pass1State)
+	if err != nil {
+		t.Fatalf("marshal migration state: %v", err)
+	}
+	if strings.Contains(string(encodedState), wantPass1Rev) || strings.Contains(string(encodedState), "aggregateRevision") {
+		t.Fatalf("State JSON unexpectedly exposed AggregateRevision: %s", encodedState)
+	}
+
+	// Pass 2: insert a canonical-mismatch row (event id 2) and lower semantics revision to 2 so
+	// reconcileSemanticsRevisionInTx forces rediscovery that finishes with 0 changes.
+	insertAccountingEvent(t, db, accountingFixture{
+		Hash:             "canonical-noop-pass2",
+		Provider:         "workbuddy",
+		Executor:         "executorAdapter",
+		Model:            "Deepseek-V4.1-Flash",
+		Input:            233705,
+		Output:           1148,
+		Reasoning:        458,
+		Cached:           232576,
+		CacheRead:        232576,
+		StoredMode:       "separate_from_input",
+		StoredUncached:   233705,
+		StoredTotalInput: 466281,
+		StoredRead:       232576,
+		StoredCreation:   0,
+		Total:            234854,
+		RawJSON: `{
+			"tokens":{"input_tokens":233705,"output_tokens":1148,"reasoning_tokens":458,"cached_tokens":232576,"cache_read_tokens":232576,"cache_creation_tokens":0,"total_tokens":234854},
+			"accounting_version":2,
+			"token_breakdown":{
+				"schema_version":2,
+				"quality":"complete",
+				"total_tokens":234853,
+				"input":{"total_tokens":233705,"uncached_tokens":1129,"cache_read_tokens":232576,"cache_write_tokens":0},
+				"output":{"total_tokens":1148,"non_reasoning_tokens":690,"reasoning_tokens":458},
+				"unclassified_tokens":0
+			}
+		}`,
+	})
+	if _, err := db.Exec(`insert into settings(key, value, updated_at_ms) values (?, '2', 1)
+		on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+		UsageCacheAccountingSemanticsRevisionKey); err != nil {
+		t.Fatalf("set semantics revision 2: %v", err)
+	}
+
+	pass2Discovered, err := repo.DiscoverUsageCacheAccounting(ctx)
+	if err != nil {
+		t.Fatalf("discover pass 2: %v", err)
+	}
+	if pass2Discovered.Status != StatusPending || pass2Discovered.TargetEventID != 2 {
+		t.Fatalf("pass 2 discovered = %#v, want pending target=2", pass2Discovered)
+	}
+	if pass2Discovered.AggregateRevision != wantPass1Rev {
+		t.Fatalf("pass 2 discovered AggregateRevision = %q, want preserved %q", pass2Discovered.AggregateRevision, wantPass1Rev)
+	}
+	runUsageCacheAccountingToCompletion(t, repo, 10)
+
+	pass2State, found, err := repo.UsageCacheAccountingState(ctx)
+	if err != nil || !found {
+		t.Fatalf("pass 2 state: found=%v err=%v", found, err)
+	}
+	if pass2State.Status != StatusCompleted || pass2State.ChangedRows != 0 || pass2State.TargetEventID != 2 {
+		t.Fatalf("pass 2 completed state = %#v, want completed changed=0 target=2", pass2State)
+	}
+	if pass2State.AggregateRevision != wantPass1Rev {
+		t.Fatalf("pass 2 AggregateRevision = %q, want preserved %q", pass2State.AggregateRevision, wantPass1Rev)
+	}
+	var aggRev string
+	if err := db.QueryRow(`select structure_revision from usage_hourly_aggregate_state where aggregate_name = ?`,
+		usageaggregaterepo.AggregateName).Scan(&aggRev); err != nil {
+		t.Fatalf("read aggregate structure_revision: %v", err)
+	}
+	if aggRev != wantPass1Rev {
+		t.Fatalf("hourly aggregate structure_revision = %q, want %q", aggRev, wantPass1Rev)
+	}
+
+	// Pass 3: a subsequent mutating pass updates both hourly aggregate state and persisted setting.
+	insertAccountingEvent(t, db, accountingFixture{
+		Hash:             "canonical-mutating-pass3",
+		Provider:         "unknown-provider",
+		Executor:         "executorAdapter",
+		Model:            "custom-model",
+		Input:            120,
+		Output:           10,
+		Cached:           25,
+		CacheRead:        20,
+		CacheCreation:    5,
+		StoredMode:       "separate_from_input",
+		StoredUncached:   120,
+		StoredTotalInput: 145,
+		StoredRead:       20,
+		StoredCreation:   5,
+		Total:            135,
+		RawJSON: `{
+			"tokens":{"input_tokens":120,"output_tokens":10,"cached_tokens":25,"cache_read_tokens":20,"cache_creation_tokens":5,"total_tokens":135},
+			"accounting_version":2,
+			"token_breakdown":{
+				"schema_version":2,
+				"quality":"complete",
+				"total_tokens":135,
+				"input":{"total_tokens":125,"uncached_tokens":100,"cache_read_tokens":20,"cache_write_tokens":5},
+				"output":{"total_tokens":10,"non_reasoning_tokens":10,"reasoning_tokens":0},
+				"unclassified_tokens":0
+			}
+		}`,
+	})
+	if _, err := db.Exec(`insert into settings(key, value, updated_at_ms) values (?, '2', 1)
+		on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+		UsageCacheAccountingSemanticsRevisionKey); err != nil {
+		t.Fatalf("set semantics revision 2 for pass 3: %v", err)
+	}
+	if _, err := repo.DiscoverUsageCacheAccounting(ctx); err != nil {
+		t.Fatalf("discover pass 3: %v", err)
+	}
+	runUsageCacheAccountingToCompletion(t, repo, 10)
+
+	pass3State, found, err := repo.UsageCacheAccountingState(ctx)
+	if err != nil || !found {
+		t.Fatalf("pass 3 state: found=%v err=%v", found, err)
+	}
+	wantPass3Rev := wantPass1Rev + usageaggregaterepo.CacheAccountingV2RevisionMarker(
+		pass3State.StartedAtMS,
+		pass3State.TargetEventID,
+	)
+	if pass3State.AggregateRevision != wantPass3Rev {
+		t.Fatalf("pass 3 AggregateRevision = %q, want %q", pass3State.AggregateRevision, wantPass3Rev)
+	}
+	if err := db.QueryRow(`select structure_revision from usage_hourly_aggregate_state where aggregate_name = ?`,
+		usageaggregaterepo.AggregateName).Scan(&aggRev); err != nil {
+		t.Fatalf("read pass 3 aggregate structure_revision: %v", err)
+	}
+	if aggRev != wantPass3Rev {
+		t.Fatalf("pass 3 hourly aggregate structure_revision = %q, want %q", aggRev, wantPass3Rev)
+	}
+}
+
+func TestUsageCacheAccountingLegacyMarkedDBPreservesAggregateRevisionOnNoOpRediscovery(t *testing.T) {
+	t.Run("marked legacy DB preserves single-marker revision before reset", func(t *testing.T) {
+		db := openMigrationTestDB(t)
+		ctx := context.Background()
+
+		const (
+			legacyStartedAtMS = int64(1700000000000)
+			legacyTargetID    = int64(1)
+		)
+		legacyRev := usageaggregaterepo.StructureRevision + usageaggregaterepo.CacheAccountingV2RevisionMarker(
+			legacyStartedAtMS,
+			legacyTargetID,
+		)
+		if _, err := db.Exec(`update usage_data_migrations set
+			status = ?, last_event_id = ?, target_event_id = ?,
+			processed_rows = 1, changed_rows = 1, applied_rows = 1,
+			started_at_ms = ?, updated_at_ms = ?, finished_at_ms = ?, last_error = null
+		where name = ?`,
+			StatusCompleted, legacyTargetID, legacyTargetID,
+			legacyStartedAtMS, legacyStartedAtMS, legacyStartedAtMS, UsageCacheAccountingMigrationName,
+		); err != nil {
+			t.Fatalf("seed legacy completed migration: %v", err)
+		}
+		if _, err := db.Exec(`update usage_hourly_aggregate_state set structure_revision = ?
+			where aggregate_name = ?`, legacyRev, usageaggregaterepo.AggregateName); err != nil {
+			t.Fatalf("seed legacy aggregate revision: %v", err)
+		}
+		if _, err := db.Exec(`delete from settings where key = ?`, UsageCacheAccountingAggregateRevisionKey); err != nil {
+			t.Fatalf("clear aggregate revision setting: %v", err)
+		}
+		if _, err := db.Exec(`insert into settings(key, value, updated_at_ms) values (?, '2', 1)
+			on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+			UsageCacheAccountingSemanticsRevisionKey); err != nil {
+			t.Fatalf("set semantics revision 2: %v", err)
+		}
+		// Insert canonical-mismatch row so rev 2->3 forces rediscovery with 0 changes.
+		insertAccountingEvent(t, db, accountingFixture{
+			Hash:             "legacy-db-noop-candidate",
+			Provider:         "workbuddy",
+			Executor:         "executorAdapter",
+			Model:            "Deepseek-V4.1-Flash",
+			Input:            233705,
+			Output:           1148,
+			Reasoning:        458,
+			Cached:           232576,
+			CacheRead:        232576,
+			StoredMode:       "separate_from_input",
+			StoredUncached:   233705,
+			StoredTotalInput: 466281,
+			StoredRead:       232576,
+			StoredCreation:   0,
+			Total:            234854,
+			RawJSON: `{
+				"tokens":{"input_tokens":233705,"output_tokens":1148,"reasoning_tokens":458,"cached_tokens":232576,"cache_read_tokens":232576,"cache_creation_tokens":0,"total_tokens":234854},
+				"accounting_version":2,
+				"token_breakdown":{
+					"schema_version":2,
+					"quality":"complete",
+					"total_tokens":234853,
+					"input":{"total_tokens":233705,"uncached_tokens":1129,"cache_read_tokens":232576,"cache_write_tokens":0},
+					"output":{"total_tokens":1148,"non_reasoning_tokens":690,"reasoning_tokens":458},
+					"unclassified_tokens":0
+				}
+			}`,
+		})
+
+		repo := New(db)
+		discovered, err := repo.DiscoverUsageCacheAccounting(ctx)
+		if err != nil {
+			t.Fatalf("discover legacy DB rediscovery: %v", err)
+		}
+		if discovered.Status != StatusPending || discovered.StartedAtMS == legacyStartedAtMS {
+			t.Fatalf("discovered = %#v, want pending with new started_at_ms", discovered)
+		}
+		if discovered.AggregateRevision != legacyRev {
+			t.Fatalf("discovered AggregateRevision = %q, want preserved %q", discovered.AggregateRevision, legacyRev)
+		}
+		runUsageCacheAccountingToCompletion(t, repo, 10)
+
+		after, found, err := repo.UsageCacheAccountingState(ctx)
+		if err != nil || !found {
+			t.Fatalf("state after no-op rediscovery: found=%v err=%v", found, err)
+		}
+		if after.Status != StatusCompleted || after.ChangedRows != 0 {
+			t.Fatalf("after state = %#v, want completed with 0 changes", after)
+		}
+		if after.AggregateRevision != legacyRev {
+			t.Fatalf("after AggregateRevision = %q, want %q", after.AggregateRevision, legacyRev)
+		}
+		var storedSetting string
+		if err := db.QueryRow(`select value from settings where key = ?`, UsageCacheAccountingAggregateRevisionKey).Scan(&storedSetting); err != nil {
+			t.Fatalf("read persisted legacy aggregate revision setting: %v", err)
+		}
+		if storedSetting != legacyRev {
+			t.Fatalf("settings[%s] = %q, want %q", UsageCacheAccountingAggregateRevisionKey, storedSetting, legacyRev)
+		}
+	})
+
+	t.Run("unmarked legacy DB does not persist base revision setting", func(t *testing.T) {
+		db := openMigrationTestDB(t)
+		ctx := context.Background()
+		markMigrationCompleted(t, db)
+		if _, err := db.Exec(`insert into settings(key, value, updated_at_ms) values (?, '2', 1)
+			on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+			UsageCacheAccountingSemanticsRevisionKey); err != nil {
+			t.Fatalf("set semantics revision 2: %v", err)
+		}
+		insertAccountingEvent(t, db, accountingFixture{
+			Hash:             "unmarked-db-noop-candidate",
+			Provider:         "workbuddy",
+			Executor:         "executorAdapter",
+			Model:            "Deepseek-V4.1-Flash",
+			Input:            233705,
+			Output:           1148,
+			Reasoning:        458,
+			Cached:           232576,
+			CacheRead:        232576,
+			StoredMode:       "separate_from_input",
+			StoredUncached:   233705,
+			StoredTotalInput: 466281,
+			StoredRead:       232576,
+			StoredCreation:   0,
+			Total:            234854,
+			RawJSON: `{
+				"tokens":{"input_tokens":233705,"output_tokens":1148,"reasoning_tokens":458,"cached_tokens":232576,"cache_read_tokens":232576,"cache_creation_tokens":0,"total_tokens":234854},
+				"accounting_version":2,
+				"token_breakdown":{
+					"schema_version":2,
+					"quality":"complete",
+					"total_tokens":234853,
+					"input":{"total_tokens":233705,"uncached_tokens":1129,"cache_read_tokens":232576,"cache_write_tokens":0},
+					"output":{"total_tokens":1148,"non_reasoning_tokens":690,"reasoning_tokens":458},
+					"unclassified_tokens":0
+				}
+			}`,
+		})
+
+		repo := New(db)
+		if _, err := repo.DiscoverUsageCacheAccounting(ctx); err != nil {
+			t.Fatalf("discover unmarked DB rediscovery: %v", err)
+		}
+		runUsageCacheAccountingToCompletion(t, repo, 10)
+
+		var storedSetting string
+		err := db.QueryRow(`select value from settings where key = ?`, UsageCacheAccountingAggregateRevisionKey).Scan(&storedSetting)
+		if !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("settings[%s] = %q err=%v, want sql.ErrNoRows", UsageCacheAccountingAggregateRevisionKey, storedSetting, err)
+		}
+	})
+}

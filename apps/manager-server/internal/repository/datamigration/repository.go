@@ -16,6 +16,7 @@ import (
 const (
 	UsageCacheAccountingMigrationName            = "usage_cache_accounting_v2"
 	UsageCacheAccountingSemanticsRevisionKey     = "usage_cache_accounting_semantics_revision"
+	UsageCacheAccountingAggregateRevisionKey     = "usage_cache_accounting_v2_aggregate_revision"
 	CurrentUsageCacheAccountingSemanticsRevision = 3
 )
 
@@ -40,17 +41,18 @@ const (
 )
 
 type State struct {
-	Name          string `json:"name"`
-	Status        string `json:"status"`
-	LastEventID   int64  `json:"lastEventId"`
-	TargetEventID int64  `json:"targetEventId"`
-	ProcessedRows int64  `json:"processedRows"`
-	ChangedRows   int64  `json:"changedRows"`
-	AppliedRows   int64  `json:"appliedRows"`
-	StartedAtMS   int64  `json:"startedAtMs,omitempty"`
-	UpdatedAtMS   int64  `json:"updatedAtMs"`
-	FinishedAtMS  int64  `json:"finishedAtMs,omitempty"`
-	LastError     string `json:"lastError,omitempty"`
+	Name              string `json:"name"`
+	Status            string `json:"status"`
+	LastEventID       int64  `json:"lastEventId"`
+	TargetEventID     int64  `json:"targetEventId"`
+	ProcessedRows     int64  `json:"processedRows"`
+	ChangedRows       int64  `json:"changedRows"`
+	AppliedRows       int64  `json:"appliedRows"`
+	StartedAtMS       int64  `json:"startedAtMs,omitempty"`
+	UpdatedAtMS       int64  `json:"updatedAtMs"`
+	FinishedAtMS      int64  `json:"finishedAtMs,omitempty"`
+	LastError         string `json:"lastError,omitempty"`
+	AggregateRevision string `json:"-"`
 }
 
 type BatchResult struct {
@@ -100,10 +102,11 @@ func New(db *sql.DB) Repository {
 
 func (r *repository) UsageCacheAccountingState(ctx context.Context) (State, bool, error) {
 	state, err := readState(r.db.QueryRowContext(ctx, `select
-		name, status, last_event_id, target_event_id, processed_rows, changed_rows, applied_rows,
-		started_at_ms, updated_at_ms, finished_at_ms, last_error
-	from usage_data_migrations
-	where name = ?`, UsageCacheAccountingMigrationName))
+		m.name, m.status, m.last_event_id, m.target_event_id, m.processed_rows, m.changed_rows, m.applied_rows,
+		m.started_at_ms, m.updated_at_ms, m.finished_at_ms, m.last_error,
+		(select value from settings where key = ?)
+	from usage_data_migrations m
+	where m.name = ?`, UsageCacheAccountingAggregateRevisionKey, UsageCacheAccountingMigrationName))
 	if errors.Is(err, sql.ErrNoRows) {
 		return State{}, false, nil
 	}
@@ -200,7 +203,13 @@ func (r *repository) DiscoverUsageCacheAccounting(ctx context.Context) (State, e
 		if err := tx.Commit(); err != nil {
 			return State{}, err
 		}
-		return State{Name: UsageCacheAccountingMigrationName, Status: StatusCompleted, UpdatedAtMS: nowMS, FinishedAtMS: nowMS}, nil
+		return State{
+			Name:              UsageCacheAccountingMigrationName,
+			Status:            StatusCompleted,
+			UpdatedAtMS:       nowMS,
+			FinishedAtMS:      nowMS,
+			AggregateRevision: state.AggregateRevision,
+		}, nil
 	}
 
 	if _, err := tx.ExecContext(ctx, `update usage_data_migrations set
@@ -213,11 +222,12 @@ func (r *repository) DiscoverUsageCacheAccounting(ctx context.Context) (State, e
 		return State{}, err
 	}
 	return State{
-		Name:          UsageCacheAccountingMigrationName,
-		Status:        StatusPending,
-		TargetEventID: targetEventID,
-		StartedAtMS:   nowMS,
-		UpdatedAtMS:   nowMS,
+		Name:              UsageCacheAccountingMigrationName,
+		Status:            StatusPending,
+		TargetEventID:     targetEventID,
+		StartedAtMS:       nowMS,
+		UpdatedAtMS:       nowMS,
+		AggregateRevision: state.AggregateRevision,
 	}, nil
 }
 
@@ -501,10 +511,11 @@ func equalNullableInt(value sql.NullInt64, want int64) bool {
 
 func stateInTx(ctx context.Context, tx *sql.Tx) (State, error) {
 	return readState(tx.QueryRowContext(ctx, `select
-			name, status, last_event_id, target_event_id, processed_rows, changed_rows, applied_rows,
-			started_at_ms, updated_at_ms, finished_at_ms, last_error
-	from usage_data_migrations
-	where name = ?`, UsageCacheAccountingMigrationName))
+		m.name, m.status, m.last_event_id, m.target_event_id, m.processed_rows, m.changed_rows, m.applied_rows,
+		m.started_at_ms, m.updated_at_ms, m.finished_at_ms, m.last_error,
+		(select value from settings where key = ?)
+	from usage_data_migrations m
+	where m.name = ?`, UsageCacheAccountingAggregateRevisionKey, UsageCacheAccountingMigrationName))
 }
 
 type rowScanner interface {
@@ -514,7 +525,7 @@ type rowScanner interface {
 func readState(row rowScanner) (State, error) {
 	var state State
 	var startedAtMS, finishedAtMS sql.NullInt64
-	var lastError sql.NullString
+	var lastError, aggregateRevision sql.NullString
 	if err := row.Scan(
 		&state.Name,
 		&state.Status,
@@ -527,12 +538,14 @@ func readState(row rowScanner) (State, error) {
 		&state.UpdatedAtMS,
 		&finishedAtMS,
 		&lastError,
+		&aggregateRevision,
 	); err != nil {
 		return State{}, err
 	}
 	state.StartedAtMS = startedAtMS.Int64
 	state.FinishedAtMS = finishedAtMS.Int64
 	state.LastError = lastError.String
+	state.AggregateRevision = aggregateRevision.String
 	return state, nil
 }
 
@@ -601,7 +614,7 @@ func applyChangesBatchInTx(ctx context.Context, tx *sql.Tx, state State, batchSi
 		return BatchResult{State: state}, nil
 	}
 	if state.AppliedRows == 0 {
-		if err := invalidateDerivedDataInTx(ctx, tx, state); err != nil {
+		if err := invalidateDerivedDataInTx(ctx, tx, &state); err != nil {
 			return BatchResult{}, err
 		}
 	}
@@ -676,7 +689,7 @@ func applyChangesBatchInTx(ctx context.Context, tx *sql.Tx, state State, batchSi
 	return BatchResult{State: state, Processed: applyRows}, nil
 }
 
-func invalidateDerivedDataInTx(ctx context.Context, tx *sql.Tx, state State) error {
+func invalidateDerivedDataInTx(ctx context.Context, tx *sql.Tx, state *State) error {
 	var latestEventID int64
 	if err := tx.QueryRowContext(ctx, `select coalesce(max(id), 0) from usage_events`).Scan(&latestEventID); err != nil {
 		return err
@@ -690,7 +703,7 @@ func invalidateDerivedDataInTx(ctx context.Context, tx *sql.Tx, state State) err
 	).Scan(&aggregateRevision); err != nil {
 		return err
 	}
-	marker := fmt.Sprintf(":cache-accounting-v2-%d-%d", state.StartedAtMS, state.TargetEventID)
+	marker := usageaggregate.CacheAccountingV2RevisionMarker(state.StartedAtMS, state.TargetEventID)
 	if !strings.HasSuffix(aggregateRevision, marker) {
 		aggregateRevision += marker
 	}
@@ -708,6 +721,10 @@ func invalidateDerivedDataInTx(ctx context.Context, tx *sql.Tx, state State) err
 	); err != nil {
 		return err
 	}
+	if err := writeUsageCacheAccountingAggregateRevisionInTx(ctx, tx, aggregateRevision, time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	state.AggregateRevision = aggregateRevision
 	status := derivedRebuildStatus(latestEventID)
 	if _, err := tx.ExecContext(ctx, `update usage_pricing_rollup_state set
 		structure_revision = '', status = ?,
@@ -928,6 +945,9 @@ func reconcileSemanticsRevisionInTx(ctx context.Context, tx *sql.Tx, state *Stat
 	}
 
 	if state.Status == StatusCompleted || (state.AppliedRows == 0 && state.Status != StatusClearing) {
+		if err := preserveLegacyAggregateRevisionInTx(ctx, tx, state, nowMS); err != nil {
+			return false, err
+		}
 		if _, err := tx.ExecContext(ctx, `delete from usage_cache_accounting_v2_changes`); err != nil {
 			return false, err
 		}
@@ -1034,6 +1054,46 @@ func writeUsageCacheAccountingSemanticsRevisionInTx(ctx context.Context, tx *sql
 		on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
 		UsageCacheAccountingSemanticsRevisionKey,
 		strconv.Itoa(CurrentUsageCacheAccountingSemanticsRevision),
+		nowMS,
+	)
+	return err
+}
+
+func preserveLegacyAggregateRevisionInTx(ctx context.Context, tx *sql.Tx, state *State, nowMS int64) error {
+	if state.AggregateRevision != "" ||
+		state.Status != StatusCompleted ||
+		state.StartedAtMS <= 0 ||
+		state.TargetEventID <= 0 {
+		return nil
+	}
+	var aggregateRevision string
+	err := tx.QueryRowContext(ctx, `select structure_revision
+		from usage_hourly_aggregate_state
+		where aggregate_name = ? and schema_version = ?`,
+		usageaggregate.AggregateName,
+		usageaggregate.SchemaVersion,
+	).Scan(&aggregateRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !usageaggregate.IsLegacyCacheAccountingV2StructureRevision(aggregateRevision, state.StartedAtMS, state.TargetEventID) {
+		return nil
+	}
+	if err := writeUsageCacheAccountingAggregateRevisionInTx(ctx, tx, aggregateRevision, nowMS); err != nil {
+		return err
+	}
+	state.AggregateRevision = aggregateRevision
+	return nil
+}
+
+func writeUsageCacheAccountingAggregateRevisionInTx(ctx context.Context, tx *sql.Tx, aggregateRevision string, nowMS int64) error {
+	_, err := tx.ExecContext(ctx, `insert into settings(key, value, updated_at_ms) values (?, ?, ?)
+		on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+		UsageCacheAccountingAggregateRevisionKey,
+		aggregateRevision,
 		nowMS,
 	)
 	return err
