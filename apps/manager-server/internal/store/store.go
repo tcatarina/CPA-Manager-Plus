@@ -88,6 +88,7 @@ type CredentialTimelinePoint = usageevent.CredentialTimelinePoint
 type APIKeyTimelinePoint = usageevent.APIKeyTimelinePoint
 type APIKeyModelStat = usageevent.APIKeyModelStat
 type TaskBucket = usageevent.TaskBucket
+type TaskBucketSummary = usageevent.TaskBucketSummary
 type EventPageItem = usageevent.EventPageItem
 type EventsPage = usageevent.EventsPage
 type HeaderSnapshot = usageevent.HeaderSnapshot
@@ -1056,6 +1057,10 @@ func (s *Store) APIKeyModelStatsWithFilter(ctx context.Context, filter Analytics
 
 func (s *Store) TaskBucketsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]TaskBucket, error) {
 	return s.UsageEvents.TaskBucketsWithFilter(ctx, filter)
+}
+
+func (s *Store) SummarizeTaskBucketsWithFilter(ctx context.Context, filter AnalyticsFilter) (TaskBucketSummary, error) {
+	return s.UsageEvents.SummarizeTaskBucketsWithFilter(ctx, filter)
 }
 
 func (s *Store) RecentFailuresWithFilter(ctx context.Context, filter AnalyticsFilter, limit int) ([]RecentFailure, error) {

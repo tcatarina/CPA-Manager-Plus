@@ -406,6 +406,11 @@ type APIKeyModelStat struct {
 	LatencySamples        int64
 }
 
+type TaskBucketSummary struct {
+	ApproxTasks        int64
+	ApproxTaskFailures int64
+}
+
 type TaskBucket struct {
 	BucketKey           string
 	Total               int64
@@ -974,25 +979,32 @@ order by timestamp_ms`, where)
 
 func (r *repository) LatencySummaryWithFilter(ctx context.Context, filter AnalyticsFilter) (LatencySummary, error) {
 	where, args := analyticsWhere(filter)
-	query := fmt.Sprintf(`with samples(kind, value) as (
-	select 'latency', latency_ms from usage_events %s and latency_ms > 0
-	union all
-	select 'ttft', ttft_ms from usage_events %s and ttft_ms > 0
-), ranked as (
-	select
-		kind,
-		value,
-		row_number() over (partition by kind order by value) as sample_number,
-		count(*) over (partition by kind) as sample_count
-	from samples
+	// Materialize only the two sample columns once: filtered requests otherwise
+	// repeat table lookups for both counts and both nearest-rank selections.
+	query := fmt.Sprintf(`with samples as materialized (
+	select latency_ms, ttft_ms from usage_events %s
 )
-select kind, value
-from ranked
-where sample_number = ((sample_count * 95) + 99) / 100`, where, where)
-	queryArgs := make([]any, 0, len(args)*2)
-	queryArgs = append(queryArgs, args...)
-	queryArgs = append(queryArgs, args...)
-	rows, err := r.db.QueryContext(ctx, query, queryArgs...)
+select 'latency', (
+	select latency_ms from samples where latency_ms > 0
+	order by latency_ms limit 1 offset (
+		select max(0, ((count(*) * 95) + 99) / 100 - 1) from samples where latency_ms > 0
+	)
+)
+union all
+select 'ttft', (
+	select ttft_ms from samples where ttft_ms > 0
+	order by ttft_ms limit 1 offset (
+		select max(0, ((count(*) * 95) + 99) / 100 - 1) from samples where ttft_ms > 0
+	)
+)`, where)
+	// ReadOnly starts a deferred snapshot even with the store's immediate-write
+	// DSN, keeping both percentiles consistent without reserving the writer lock.
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return LatencySummary{}, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return LatencySummary{}, err
 	}
@@ -1001,21 +1013,21 @@ where sample_number = ((sample_count * 95) + 99) / 100`, where, where)
 	var summary LatencySummary
 	for rows.Next() {
 		var kind string
-		var value float64
+		var value sql.NullFloat64
 		if err := rows.Scan(&kind, &value); err != nil {
 			return LatencySummary{}, err
 		}
 		switch kind {
 		case "latency":
-			summary.P95LatencyMS = sql.NullFloat64{Float64: value, Valid: true}
+			summary.P95LatencyMS = value
 		case "ttft":
-			summary.P95TTFTMS = sql.NullFloat64{Float64: value, Valid: true}
+			summary.P95TTFTMS = value
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return LatencySummary{}, err
 	}
-	return summary, nil
+	return summary, tx.Commit()
 }
 
 func percentile95(values []float64) (float64, bool) {
@@ -2631,6 +2643,20 @@ limit 500`, args...)
 	return buckets, rows.Err()
 }
 
+func (r *repository) SummarizeTaskBucketsWithFilter(ctx context.Context, filter AnalyticsFilter) (TaskBucketSummary, error) {
+	where, args := analyticsWhere(filter)
+	var summary TaskBucketSummary
+	err := r.db.QueryRowContext(ctx, `select count(*), coalesce(sum(has_failure), 0) from (
+	select coalesce(timestamp, '') || '|' || coalesce(source_hash, '') || '|' || coalesce(auth_index, '') as bucket_key,
+		max(case when failed = 1 then 1 else 0 end) as has_failure
+	from usage_events `+where+`
+	group by bucket_key, source_hash, auth_index
+	order by max(timestamp_ms) desc
+	limit 500
+)`, args...).Scan(&summary.ApproxTasks, &summary.ApproxTaskFailures)
+	return summary, err
+}
+
 func (r *repository) RecentFailuresWithFilter(ctx context.Context, filter AnalyticsFilter, limit int) ([]RecentFailure, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -3033,6 +3059,12 @@ func (r *repository) ActiveDaysWithFilter(ctx context.Context, filter AnalyticsF
 	if location == nil {
 		location = time.UTC
 	}
+	if query, queryArgs, ok := activeDaysSQL(filter, location); ok {
+		var count int64
+		err := r.db.QueryRowContext(ctx, query, queryArgs...).Scan(&count)
+		return count, err
+	}
+	// Very long transition histories retain the exact Go calendar fallback.
 	where, args := analyticsWhere(filter)
 	rows, err := r.db.QueryContext(ctx, `select timestamp_ms from usage_events `+where, args...)
 	if err != nil {
@@ -3052,6 +3084,49 @@ func (r *repository) ActiveDaysWithFilter(ctx context.Context, filter AnalyticsF
 		return 0, err
 	}
 	return int64(len(activeDays)), nil
+}
+
+// activeDaysSQL keeps timezone conversion in Go, but counts days entirely in
+// SQLite. ZoneBounds visits every offset interval, including historical offsets
+// measured in seconds; equal offsets at the window endpoints alone are not enough.
+func activeDaysSQL(filter AnalyticsFilter, location *time.Location) (string, []any, bool) {
+	where, filterArgs := analyticsWhere(filter)
+	var offsets strings.Builder
+	var args []any
+	cursor := time.UnixMilli(filter.FromMS).In(location)
+	end := time.UnixMilli(filter.ToMS)
+	for intervals := 0; ; intervals++ {
+		if intervals == 64 {
+			return "", nil, false
+		}
+		_, offset := cursor.Zone()
+		_, until := cursor.ZoneBounds()
+		if until.IsZero() || !until.Before(end) || !cursor.Before(end) {
+			if intervals == 0 {
+				offsets.WriteString("?")
+			} else {
+				offsets.WriteString(" else ? end")
+			}
+			args = append(args, int64(offset)*1000)
+			break
+		}
+		if !until.After(cursor) {
+			return "", nil, false
+		}
+		if intervals == 0 {
+			offsets.WriteString("case")
+		}
+		offsets.WriteString(" when timestamp_ms < ? then ?")
+		args = append(args, until.UnixMilli(), int64(offset)*1000)
+		cursor = until.In(location)
+	}
+	// Divide before adding the offset to avoid overflowing timestamp_ms near
+	// int64 limits. Correct truncation toward zero to floor for negative epochs.
+	query := `select count(distinct utc_day + shifted / 86400000 - (shifted % 86400000 < 0))
+from (select timestamp_ms / 86400000 as utc_day,
+	timestamp_ms % 86400000 + ` + offsets.String() + ` as shifted
+	from usage_events ` + where + `)`
+	return query, append(args, filterArgs...), true
 }
 
 func (r *repository) ZeroTokenModelsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]string, error) {
