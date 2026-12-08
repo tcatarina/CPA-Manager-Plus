@@ -183,6 +183,35 @@ type ChannelModelStat struct {
 	LatencySamples        int64
 }
 
+type ChannelProviderModelStat struct {
+	usage.LongContextTokens
+	usage.PricingBand
+	AuthIndex                    string
+	Source                       string
+	AccountSnapshot              string
+	AuthLabelSnapshot            string
+	AuthProviderSnapshot         string
+	ExplicitAuthProviderSnapshot string
+	Provider                     string
+	AuthAccountIDSnapshot        string
+	Model                        string
+	BillingModel                 string
+	ServiceTier                  string
+	Calls                        int64
+	SuccessCalls                 int64
+	FailureCalls                 int64
+	InputTokens                  int64
+	OutputTokens                 int64
+	CachedTokens                 int64
+	CacheReadTokens              int64
+	CacheCreationTokens          int64
+	TotalTokens                  int64
+	LastSeenMS                   int64
+	AvgLatencyMS                 sql.NullFloat64
+	LatencySamples               int64
+	LatencySumMS                 int64
+}
+
 type FailureSourceStat struct {
 	Source               string
 	SourceHash           string
@@ -1214,7 +1243,7 @@ group by
 	coalesce(nullif(auth_provider_snapshot, ''), nullif(provider, ''), ''),
 	coalesce(auth_index, ''),
 	coalesce(source_hash, '')
-order by 1, 2, 5, 4, 6`, args...)
+order by 1, 2, 5, 4, 6, 3`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1472,6 +1501,92 @@ order by count(*) desc`, args...)
 	return stats, rows.Err()
 }
 
+func (r *repository) ChannelProviderModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]ChannelProviderModelStat, error) {
+	where, args := analyticsWhere(filter)
+	rows, err := r.db.QueryContext(ctx, pricingBandedUsageEventsCTE+`
+select
+	coalesce(auth_index, ''),
+	coalesce(max(source), ''),
+	coalesce(max(account_snapshot), ''),
+	coalesce(max(auth_label_snapshot), ''),
+	coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''),
+	coalesce(max(auth_provider_snapshot), ''),
+	coalesce(max(provider), ''),
+	coalesce(max(auth_account_id_snapshot), ''),
+	analytics_model_value as model,
+	billing_model_value as billing_model,
+	pricing_model_value,
+	context_threshold_tokens_value,
+	coalesce(service_tier, '') as service_tier,
+	count(*),
+	sum(case when failed = 0 then 1 else 0 end),
+	sum(case when failed = 1 then 1 else 0 end),
+		coalesce(sum(`+normalizedInputExpr+`), 0),
+	coalesce(sum(output_tokens), 0),
+	coalesce(sum(`+compatCachedExpr+`), 0),
+	coalesce(sum(cache_read_tokens), 0),
+	coalesce(sum(cache_creation_tokens), 0),
+	coalesce(sum(`+longInputExpr+`), 0),
+	coalesce(sum(`+longOutputExpr+`), 0),
+	coalesce(sum(`+longCachedExpr+`), 0),
+	coalesce(sum(`+longCacheReadExpr+`), 0),
+	coalesce(sum(`+longCacheCreationExpr+`), 0),
+	coalesce(sum(total_tokens), 0),
+	coalesce(max(timestamp_ms), 0),
+	avg(nullif(latency_ms, 0)),
+	count(nullif(latency_ms, 0)),
+	coalesce(sum(case when latency_ms is not null and latency_ms != 0 then latency_ms else 0 end), 0)
+from banded_usage_events `+where+`
+group by coalesce(auth_index, ''), coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''), analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
+order by count(*) desc, coalesce(auth_index, '') asc, coalesce(nullif(trim(auth_provider_snapshot), ''), provider, '') asc, analytics_model_value asc, billing_model asc, pricing_model_value asc, context_threshold_tokens_value asc, coalesce(service_tier, '') asc`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	stats := make([]ChannelProviderModelStat, 0)
+	for rows.Next() {
+		var stat ChannelProviderModelStat
+		if err := rows.Scan(
+			&stat.AuthIndex,
+			&stat.Source,
+			&stat.AccountSnapshot,
+			&stat.AuthLabelSnapshot,
+			&stat.AuthProviderSnapshot,
+			&stat.ExplicitAuthProviderSnapshot,
+			&stat.Provider,
+			&stat.AuthAccountIDSnapshot,
+			&stat.Model,
+			&stat.BillingModel,
+			&stat.PricingModel,
+			&stat.ContextThresholdTokens,
+			&stat.ServiceTier,
+			&stat.Calls,
+			&stat.SuccessCalls,
+			&stat.FailureCalls,
+			&stat.InputTokens,
+			&stat.OutputTokens,
+			&stat.CachedTokens,
+			&stat.CacheReadTokens,
+			&stat.CacheCreationTokens,
+			&stat.LongInputTokens,
+			&stat.LongOutputTokens,
+			&stat.LongCachedTokens,
+			&stat.LongCacheReadTokens,
+			&stat.LongCacheCreationTokens,
+			&stat.TotalTokens,
+			&stat.LastSeenMS,
+			&stat.AvgLatencyMS,
+			&stat.LatencySamples,
+			&stat.LatencySumMS,
+		); err != nil {
+			return nil, err
+		}
+		stats = append(stats, stat)
+	}
+	return stats, rows.Err()
+}
+
 func (r *repository) FailureSourcesWithFilter(ctx context.Context, filter AnalyticsFilter) ([]FailureSourceStat, error) {
 	where, args := analyticsWhere(filter)
 	rows, err := r.db.QueryContext(ctx, `select
@@ -1522,7 +1637,7 @@ func (r *repository) AccountModelStatsWithFilter(ctx context.Context, filter Ana
 select
 	coalesce(account_snapshot, ''),
 	coalesce(auth_label_snapshot, ''),
-	coalesce(nullif(auth_provider_snapshot, ''), provider, ''),
+	coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''),
 	coalesce(max(provider), ''),
 	coalesce(max(auth_provider_snapshot), ''),
 	coalesce(max(auth_account_id_snapshot), ''),
@@ -1553,7 +1668,7 @@ select
 	avg(nullif(latency_ms, 0)),
 	count(nullif(latency_ms, 0))
 from banded_usage_events `+where+`
-group by account_snapshot, auth_label_snapshot, coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
+group by account_snapshot, auth_label_snapshot, coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
 order by max(timestamp_ms) desc, count(*) desc`, args...)
 	if err != nil {
 		return nil, err
@@ -3049,14 +3164,8 @@ func addProviderCondition(values []string, conditions *[]string, args *[]any) {
 		return
 	}
 	encoded := encodeJSONFilterValues(normalized)
-	providerConditions := []string{
-		"lower(coalesce(provider, '')) in (select value from json_each(?))",
-		"lower(coalesce(auth_provider_snapshot, '')) in (select value from json_each(?))",
-	}
-	*conditions = append(*conditions, "("+strings.Join(providerConditions, " or ")+")")
-	for range providerConditions {
-		*args = append(*args, encoded)
-	}
+	*conditions = append(*conditions, "lower(trim(coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''))) in (select value from json_each(?))")
+	*args = append(*args, encoded)
 }
 
 func addAccountCondition(values []string, conditions *[]string, args *[]any) {

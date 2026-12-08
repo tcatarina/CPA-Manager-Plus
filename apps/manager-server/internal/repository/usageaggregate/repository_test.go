@@ -42,6 +42,429 @@ func TestIsCurrentStructureRevision(t *testing.T) {
 	}
 }
 
+func TestCacheAccountingV2RevisionMarker(t *testing.T) {
+	if got, want := CacheAccountingV2RevisionMarker(1700000000000, 42), ":cache-accounting-v2-1700000000000-42"; got != want {
+		t.Fatalf("CacheAccountingV2RevisionMarker = %q, want %q", got, want)
+	}
+}
+
+func TestIsLegacyCacheAccountingV2StructureRevision(t *testing.T) {
+	const (
+		rebuildHex  = "0123456789abcdef0123456789abcdef"
+		startedAtMS = int64(1700000000000)
+		targetID    = int64(42)
+	)
+	marker := CacheAccountingV2RevisionMarker(startedAtMS, targetID)
+	priorMarker := CacheAccountingV2RevisionMarker(1699999000000, 10)
+
+	for _, valid := range []string{
+		StructureRevision + marker,
+		StructureRevision + ":rebuild-" + rebuildHex + marker,
+	} {
+		if !IsLegacyCacheAccountingV2StructureRevision(valid, startedAtMS, targetID) {
+			t.Fatalf("IsLegacyCacheAccountingV2StructureRevision(%q) = false, want true", valid)
+		}
+	}
+
+	for _, invalid := range []string{
+		"",
+		StructureRevision,
+		StructureRevision + ":rebuild-" + rebuildHex,
+		StructureRevision + priorMarker + marker,
+		StructureRevision + ":rebuild-" + rebuildHex + priorMarker + marker,
+		StructureRevision + marker + ":extra",
+		"legacy" + marker,
+		marker,
+	} {
+		if IsLegacyCacheAccountingV2StructureRevision(invalid, startedAtMS, targetID) {
+			t.Fatalf("IsLegacyCacheAccountingV2StructureRevision(%q) = true, want false", invalid)
+		}
+	}
+	if IsLegacyCacheAccountingV2StructureRevision(StructureRevision+CacheAccountingV2RevisionMarker(0, targetID), 0, targetID) {
+		t.Fatal("accepted zero startedAtMS")
+	}
+	if IsLegacyCacheAccountingV2StructureRevision(StructureRevision+CacheAccountingV2RevisionMarker(startedAtMS, 0), startedAtMS, 0) {
+		t.Fatal("accepted zero targetEventID")
+	}
+}
+
+func TestIsCurrentStructureRevisionWithMigration(t *testing.T) {
+	const (
+		rebuildHex  = "0123456789abcdef0123456789abcdef"
+		startedAtMS = int64(1700000000000)
+		targetID    = int64(42)
+	)
+	marker := CacheAccountingV2RevisionMarker(startedAtMS, targetID)
+	priorMarker := CacheAccountingV2RevisionMarker(1699999000000, 10)
+	laterHigherMarker := CacheAccountingV2RevisionMarker(1700005000000, 100)
+	nonMonotonicLowerMarker := CacheAccountingV2RevisionMarker(1700001000000, 25)
+
+	tests := []struct {
+		name      string
+		revision  string
+		migration CacheAccountingMigrationContext
+		want      bool
+	}{
+		{
+			name:      "base revision without migration",
+			revision:  StructureRevision,
+			migration: CacheAccountingMigrationContext{Completed: false},
+			want:      true,
+		},
+		{
+			name:     "base revision with completed migration",
+			revision: StructureRevision,
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: targetID,
+			},
+			want: true,
+		},
+		{
+			name:      "rebuild revision without migration",
+			revision:  StructureRevision + ":rebuild-" + rebuildHex,
+			migration: CacheAccountingMigrationContext{Completed: false},
+			want:      true,
+		},
+		{
+			name:     "persisted single marker matches even after no-op pass overwrote scan metadata",
+			revision: StructureRevision + priorMarker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + priorMarker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: true,
+		},
+		{
+			name:     "persisted rebuild plus single marker",
+			revision: StructureRevision + ":rebuild-" + rebuildHex + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + ":rebuild-" + rebuildHex + marker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: true,
+		},
+		{
+			name:     "persisted multi-pass chained markers",
+			revision: StructureRevision + priorMarker + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + priorMarker + marker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: true,
+		},
+		{
+			name:     "persisted rebuild plus multi-pass chained markers",
+			revision: StructureRevision + ":rebuild-" + rebuildHex + priorMarker + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + ":rebuild-" + rebuildHex + priorMarker + marker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: true,
+		},
+		{
+			name:     "persisted non-monotonic timestamps and target IDs accepted",
+			revision: StructureRevision + laterHigherMarker + nonMonotonicLowerMarker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + laterHigherMarker + nonMonotonicLowerMarker,
+				StartedAtMS:                1700001000000,
+				TargetEventID:              25,
+			},
+			want: true,
+		},
+		{
+			name:     "persisted non-adjacent repeated marker accepted",
+			revision: StructureRevision + priorMarker + marker + priorMarker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + priorMarker + marker + priorMarker,
+			},
+			want: true,
+		},
+		{
+			name:     "persisted adjacent duplicate markers rejected",
+			revision: StructureRevision + marker + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + marker + marker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted trailing adjacent duplicate markers rejected",
+			revision: StructureRevision + priorMarker + marker + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + priorMarker + marker + marker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted mismatch rejected even when trailing marker matches legacy metadata",
+			revision: StructureRevision + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + priorMarker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted whitespace setting fails closed instead of legacy fallback",
+			revision: StructureRevision + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: " ",
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted chain rejected when migration not completed",
+			revision: StructureRevision + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  false,
+				PersistedAggregateRevision: StructureRevision + marker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted malformed zero marker rejected",
+			revision: StructureRevision + ":cache-accounting-v2-0-10" + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + ":cache-accounting-v2-0-10" + marker,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted malformed negative marker rejected",
+			revision: StructureRevision + CacheAccountingV2RevisionMarker(-1, targetID),
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + CacheAccountingV2RevisionMarker(-1, targetID),
+			},
+			want: false,
+		},
+		{
+			name:     "persisted leading zero marker rejected",
+			revision: StructureRevision + ":cache-accounting-v2-01700000000000-10" + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + ":cache-accounting-v2-01700000000000-10" + marker,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted leading zero target ID rejected",
+			revision: StructureRevision + ":cache-accounting-v2-1700000000000-042",
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + ":cache-accounting-v2-1700000000000-042",
+			},
+			want: false,
+		},
+		{
+			name:     "persisted int64 overflow marker rejected",
+			revision: StructureRevision + ":cache-accounting-v2-99999999999999999999999-42",
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + ":cache-accounting-v2-99999999999999999999999-42",
+			},
+			want: false,
+		},
+		{
+			name:     "persisted rebuild after marker rejected",
+			revision: StructureRevision + marker + ":rebuild-" + rebuildHex,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + marker + ":rebuild-" + rebuildHex,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted rebuild between markers rejected",
+			revision: StructureRevision + priorMarker + ":rebuild-" + rebuildHex + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + priorMarker + ":rebuild-" + rebuildHex + marker,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted forged trailing suffix rejected",
+			revision: StructureRevision + marker + ":extra",
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + marker + ":extra",
+			},
+			want: false,
+		},
+		{
+			name:     "persisted forged prefix rejected",
+			revision: "legacy" + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: "legacy" + marker,
+			},
+			want: false,
+		},
+		{
+			name:     "persisted empty base rejected",
+			revision: marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: marker,
+			},
+			want: false,
+		},
+		{
+			name:     "legacy single marker fallback accepted",
+			revision: StructureRevision + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: targetID,
+			},
+			want: true,
+		},
+		{
+			name:     "legacy rebuild plus single marker fallback accepted",
+			revision: StructureRevision + ":rebuild-" + rebuildHex + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: targetID,
+			},
+			want: true,
+		},
+		{
+			name:     "unpersisted arbitrary intermediate marker rejected",
+			revision: StructureRevision + priorMarker + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "unpersisted rebuild plus arbitrary intermediate marker rejected",
+			revision: StructureRevision + ":rebuild-" + rebuildHex + priorMarker + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "legacy rejected when migration not completed",
+			revision: StructureRevision + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:     false,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "legacy rejected when startedAtMS mismatches",
+			revision: StructureRevision + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS + 1,
+				TargetEventID: targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "legacy rejected when targetEventID mismatches",
+			revision: StructureRevision + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: targetID + 1,
+			},
+			want: false,
+		},
+		{
+			name:     "legacy rejected when startedAtMS is zero",
+			revision: StructureRevision + ":cache-accounting-v2-0-42",
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   0,
+				TargetEventID: targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "legacy rejected when targetEventID is zero",
+			revision: StructureRevision + ":cache-accounting-v2-1700000000000-0",
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: 0,
+			},
+			want: false,
+		},
+		{
+			name:     "legacy rejected on malformed rebuild base",
+			revision: StructureRevision + ":rebuild-short" + marker,
+			migration: CacheAccountingMigrationContext{
+				Completed:     true,
+				StartedAtMS:   startedAtMS,
+				TargetEventID: targetID,
+			},
+			want: false,
+		},
+		{
+			name:     "rejected on empty revision",
+			revision: "",
+			migration: CacheAccountingMigrationContext{
+				Completed:                  true,
+				PersistedAggregateRevision: StructureRevision + marker,
+				StartedAtMS:                startedAtMS,
+				TargetEventID:              targetID,
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := IsCurrentStructureRevisionWithMigration(tc.revision, tc.migration)
+			if got != tc.want {
+				t.Fatalf(
+					"IsCurrentStructureRevisionWithMigration(%q, %+v) = %v, want %v",
+					tc.revision,
+					tc.migration,
+					got,
+					tc.want,
+				)
+			}
+		})
+	}
+}
+
 func TestCatchUpAndLoadRowsMergeCoverageDeltaAndLateEvents(t *testing.T) {
 	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
 	if err != nil {

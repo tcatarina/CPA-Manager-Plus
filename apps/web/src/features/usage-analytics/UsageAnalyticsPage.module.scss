@@ -1264,6 +1264,12 @@
   font: inherit;
   font-weight: 800;
   cursor: pointer;
+
+  &:disabled {
+    color: var(--usage-muted);
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
 }
 
 .monoCell {
