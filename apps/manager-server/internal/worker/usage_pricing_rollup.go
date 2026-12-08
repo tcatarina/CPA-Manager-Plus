@@ -9,6 +9,7 @@ import (
 	collectorpkg "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	monitoringrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -17,6 +18,7 @@ const (
 	defaultUsagePricingBatchLimit    = 1000
 	defaultUsagePricingMaxBatches    = 10
 	defaultUsagePricingCheckInterval = 30 * time.Second
+	maxConsecutiveBusyContinues      = 3
 )
 
 type UsagePricingRollupWorker struct {
@@ -30,6 +32,7 @@ type UsagePricingRollupWorker struct {
 	nextTask          int
 	reportedStarted   [usageDerivedTaskCount]bool
 	lastReported      [usageDerivedTaskCount]int64
+	busyStreak        int
 }
 
 const (
@@ -101,6 +104,18 @@ func (w *UsagePricingRollupWorker) catchUp(ctx context.Context) bool {
 		nowMS := time.Now().UnixMilli()
 		result, err := w.catchUpTask(ctx, task, nowMS)
 		if err != nil {
+			if sqliteutil.IsBusyError(err) {
+				w.busyStreak++
+				if recordErr := w.recordTaskFailure(ctx, task, err, nowMS); recordErr != nil && ctx.Err() == nil {
+					log.Printf("[usage-derived] record %s catch-up failure: %v", usageDerivedTaskName(task), recordErr)
+				}
+				if w.busyStreak <= maxConsecutiveBusyContinues {
+					log.Printf("[usage-derived] %s catch-up deferred on sqlite busy (consecutive=%d): %v", usageDerivedTaskName(task), w.busyStreak, err)
+					return true
+				}
+				log.Printf("[usage-derived] %s catch-up stalled on sqlite busy (consecutive=%d), backing off until next check interval: %v", usageDerivedTaskName(task), w.busyStreak, err)
+				return false
+			}
 			log.Printf("[usage-derived] %s catch-up failed: %v", usageDerivedTaskName(task), err)
 			if recordErr := w.recordTaskFailure(ctx, task, err, nowMS); recordErr != nil && ctx.Err() == nil {
 				log.Printf("[usage-derived] record %s catch-up failure: %v", usageDerivedTaskName(task), recordErr)
@@ -109,11 +124,17 @@ func (w *UsagePricingRollupWorker) catchUp(ctx context.Context) bool {
 			pendingByTask[task] = false
 			continue
 		}
+		if result.Processed > 0 || result.ContinueSoon {
+			w.busyStreak = 0
+		}
 		w.logTaskProgress(task, result)
 		pendingByTask[task] = result.Pending && (result.Processed > 0 || result.ContinueSoon)
 		if !result.Pending || (result.Processed == 0 && !result.ContinueSoon) {
 			idleByTask[task] = true
 		}
+	}
+	if allUsageDerivedTasksIdle(idleByTask) {
+		w.busyStreak = 0
 	}
 	for _, pending := range pendingByTask {
 		if pending {
