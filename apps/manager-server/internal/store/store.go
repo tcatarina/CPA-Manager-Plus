@@ -80,6 +80,7 @@ type FilterOptionValues = usageevent.FilterOptionValues
 type FilterSelectorValues = usageevent.FilterSelectorValues
 type HeatmapPoint = usageevent.HeatmapPoint
 type ChannelModelStat = usageevent.ChannelModelStat
+type ChannelProviderModelStat = usageevent.ChannelProviderModelStat
 type FailureSourceStat = usageevent.FailureSourceStat
 type AccountModelStat = usageevent.AccountModelStat
 type CredentialModelStat = usageevent.CredentialModelStat
@@ -983,6 +984,10 @@ func (s *Store) HeatmapWithFilter(ctx context.Context, filter AnalyticsFilter, l
 
 func (s *Store) ChannelModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]ChannelModelStat, error) {
 	return s.UsageEvents.ChannelModelStatsWithFilter(ctx, filter)
+}
+
+func (s *Store) ChannelProviderModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]ChannelProviderModelStat, error) {
+	return s.UsageEvents.ChannelProviderModelStatsWithFilter(ctx, filter)
 }
 
 func (s *Store) FailureSourcesWithFilter(ctx context.Context, filter AnalyticsFilter) ([]FailureSourceStat, error) {

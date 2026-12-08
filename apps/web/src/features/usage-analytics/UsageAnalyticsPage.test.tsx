@@ -8,10 +8,14 @@ import { Button } from '@/components/ui/Button';
 import { Select } from '@/components/ui/Select';
 import {
   USAGE_ANALYTICS_DEFAULT_FILTERS,
+  adaptUsageAnalyticsData,
   type UsageDrilldownEvent,
   type UsageRankRow,
   type UsageTimelinePoint,
 } from './usageAnalyticsModel';
+import { buildAnalyticsFilters } from '@/features/monitoring/model/analyticsAdapters';
+import { getDefaultMonitoringCenterUiState } from '@/features/monitoring/monitoringCenterUiState';
+import { buildMonitoringInitialStateFromQuery } from '@/features/monitoring/model/monitoringCenterPageModel';
 import { UsageAnalyticsPage } from './UsageAnalyticsPage';
 
 const { mocks } = vi.hoisted(() => ({
@@ -273,6 +277,7 @@ const createUsageState = (overrides: Record<string, unknown> = {}) => {
       {
         id: 'openai',
         label: 'openai',
+        filterProvider: 'openai',
         requestCount: 12,
         successCount: 11,
         failureCount: 1,
@@ -1562,5 +1567,168 @@ describe('UsageAnalyticsPage', () => {
         .findAllByType(Button)
         .some((button) => getText(button).includes('common.refresh'))
     ).toBe(true);
+  });
+
+  it('drills down provider rows with canonical filterProvider and disables blank provider details', () => {
+    const adapted = adaptUsageAnalyticsData(
+      {
+        generated_at_ms: 1_780_000_000_000,
+        granularity: 'hour',
+        provider_stats: [
+          {
+            provider: 'Codex',
+            calls: 2,
+            success_calls: 2,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 200,
+            output_tokens: 50,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 250,
+            cost: 5,
+            average_latency_ms: 100,
+            latency_samples: 2,
+          },
+          {
+            provider: 'codex',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 100,
+            output_tokens: 20,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 120,
+            cost: 4,
+            average_latency_ms: 200,
+            latency_samples: 1,
+          },
+          {
+            provider: 'Unknown',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 80,
+            output_tokens: 20,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 100,
+            cost: 2,
+            average_latency_ms: 150,
+            latency_samples: 1,
+          },
+          {
+            provider: '',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 50,
+            output_tokens: 10,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 60,
+            cost: 1,
+            average_latency_ms: 120,
+            latency_samples: 1,
+          },
+        ],
+      },
+      'hour'
+    );
+
+    mocks.usageState = createUsageState({
+      activeTab: 'overview',
+      providerRows: adapted.providerRows,
+    });
+
+    const renderer = renderPage();
+    const providerRows = renderer.root
+      .findAllByType('tr')
+      .filter((row) =>
+        row
+          .findAllByType('button')
+          .some((button) => getText(button).includes('usage_analytics.view_request_details'))
+      );
+
+    expect(providerRows).toHaveLength(3);
+
+    const findDetailButtonForRow = (costText: string) => {
+      const tr = providerRows.find((row) => getText(row).includes(costText));
+      if (!tr) throw new Error(`Provider row not found for cost text: ${costText}`);
+      const btn = tr
+        .findAllByType('button')
+        .find((button) => getText(button).includes('usage_analytics.view_request_details'));
+      if (!btn) throw new Error(`Detail button not found for cost text: ${costText}`);
+      return btn;
+    };
+
+    const codexButton = findDetailButtonForRow('$9.00');
+    const literalUnknownButton = findDetailButtonForRow('$2.00');
+    const blankProviderButton = findDetailButtonForRow('$1.00');
+
+    expect(codexButton.props.disabled).toBe(false);
+    expect(literalUnknownButton.props.disabled).toBe(false);
+    expect(blankProviderButton.props.disabled).toBe(true);
+
+    // Blank provider detail button must remain guarded even if clicked programmatically.
+    clickHostButton(blankProviderButton);
+    expect(mocks.navigate).not.toHaveBeenCalled();
+
+    // Merged Codex+codex navigates to canonical lowercase provider=codex and bypasses shared auth_index expansion.
+    clickHostButton(codexButton);
+    expect(mocks.navigate).toHaveBeenCalledTimes(1);
+    const codexUrl = String(mocks.navigate.mock.calls[0][0]);
+    const codexQuery = codexUrl.includes('?') ? codexUrl.slice(codexUrl.indexOf('?')) : '';
+    const codexParsed = buildMonitoringInitialStateFromQuery(
+      codexQuery,
+      getDefaultMonitoringCenterUiState()
+    );
+    expect(codexParsed.selectedProvider).toBe('codex');
+
+    const sharedAuthMetaMap = new Map([
+      [
+        'shared-auth',
+        {
+          authIndex: 'shared-auth',
+          label: 'Shared Auth',
+          account: 'shared@example.com',
+          provider: 'codex',
+          status: 'active',
+          disabled: false,
+          unavailable: false,
+          runtimeOnly: false,
+          planType: 'pro',
+          updatedAt: '',
+        },
+      ],
+    ]);
+    expect(
+      buildAnalyticsFilters(
+        { provider: codexParsed.selectedProvider },
+        sharedAuthMetaMap,
+        []
+      )
+    ).toEqual({
+      providers: ['codex'],
+    });
+
+    // Literal "Unknown" provider navigates to provider=unknown (not dropped or merged with blank "").
+    clickHostButton(literalUnknownButton);
+    expect(mocks.navigate).toHaveBeenCalledTimes(2);
+    const unknownUrl = String(mocks.navigate.mock.calls[1][0]);
+    const unknownQuery = unknownUrl.includes('?') ? unknownUrl.slice(unknownUrl.indexOf('?')) : '';
+    const unknownParsed = buildMonitoringInitialStateFromQuery(
+      unknownQuery,
+      getDefaultMonitoringCenterUiState()
+    );
+    expect(unknownParsed.selectedProvider).toBe('unknown');
   });
 });

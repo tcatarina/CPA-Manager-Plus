@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -155,6 +156,7 @@ type Include struct {
 	HourlyDistribution bool              `json:"hourly_distribution"`
 	ModelShare         bool              `json:"model_share"`
 	ChannelShare       bool              `json:"channel_share"`
+	ProviderStats      bool              `json:"provider_stats,omitempty"`
 	ModelStats         bool              `json:"model_stats"`
 	FailureSources     bool              `json:"failure_sources"`
 	AccountStats       bool              `json:"account_stats"`
@@ -198,6 +200,7 @@ type Response struct {
 	ModelShare         []ModelShareRow           `json:"model_share,omitempty"`
 	ModelStats         []ModelStat               `json:"model_stats,omitempty"`
 	ChannelShare       []ChannelShareRow         `json:"channel_share,omitempty"`
+	ProviderStats      []ProviderStatRow         `json:"provider_stats,omitempty"`
 	FailureSources     []FailureSourceRow        `json:"failure_sources,omitempty"`
 	AccountStats       []AccountStatRow          `json:"account_stats,omitempty"`
 	CredentialStats    []CredentialStatRow       `json:"credential_stats,omitempty"`
@@ -574,6 +577,28 @@ type ChannelShareRow struct {
 	Tokens                int64    `json:"tokens"`
 	Cost                  float64  `json:"cost"`
 	AvgLatencyMS          *float64 `json:"average_latency_ms"`
+}
+
+type ProviderStatRow struct {
+	Provider            string                `json:"provider"`
+	Calls               int64                 `json:"calls"`
+	SuccessCalls        int64                 `json:"success_calls"`
+	FailureCalls        int64                 `json:"failure_calls"`
+	SuccessRate         float64               `json:"success_rate"`
+	InputTokens         int64                 `json:"input_tokens"`
+	OutputTokens        int64                 `json:"output_tokens"`
+	CachedTokens        int64                 `json:"cached_tokens"`
+	CacheReadTokens     int64                 `json:"cache_read_tokens"`
+	CacheCreationTokens int64                 `json:"cache_creation_tokens"`
+	CacheHitTokens      int64                 `json:"cache_hit_tokens"`
+	CacheHitInputTokens int64                 `json:"cache_hit_input_tokens"`
+	CacheHitRate        float64               `json:"cache_hit_rate"`
+	TotalTokens         int64                 `json:"total_tokens"`
+	Cost                float64               `json:"cost"`
+	AvgLatencyMS        *float64              `json:"average_latency_ms"`
+	LatencySamples      int64                 `json:"latency_samples,omitempty"`
+	LastSeenMS          int64                 `json:"last_seen_ms,omitempty"`
+	Models              []AccountModelStatRow `json:"models,omitempty"`
 }
 
 type FailureSourceRow struct {
@@ -1053,13 +1078,14 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 
 	var modelStats []store.ModelStat
 	modelStatsDerived := false
-	var channelStats []store.ChannelModelStat
+	var channelStats []store.ChannelProviderModelStat
 	channelStatsDerived := false
 	var accountStats []store.AccountModelStat
 	accountStatsDerived := false
 	var apiKeyStats []store.APIKeyModelStat
 	apiKeyStatsDerived := false
-	deriveChannelStatsFromAccounts := req.Include.ChannelShare && req.Include.AccountStats
+	needsChannelStats := req.Include.ChannelShare || req.Include.ProviderStats
+	deriveChannelStatsFromAccounts := needsChannelStats && req.Include.AccountStats
 	needsModelStats := req.Include.Summary || req.Include.ModelShare || req.Include.ModelStats
 	if needsModelStats {
 		if hourlySnapshotAvailable {
@@ -1103,10 +1129,10 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 		})
 	}
 
-	if req.Include.ChannelShare && !deriveChannelStatsFromAccounts {
+	if needsChannelStats && !deriveChannelStatsFromAccounts {
 		queries.Go(func(queryCtx context.Context) error {
 			var queryErr error
-			channelStats, channelStatsDerived, queryErr = s.channelModelStatsWithSource(queryCtx, filter)
+			channelStats, channelStatsDerived, queryErr = s.channelProviderModelStatsWithSource(queryCtx, filter)
 			return queryErr
 		})
 	}
@@ -1376,7 +1402,7 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 		return Response{}, err
 	}
 	if deriveChannelStatsFromAccounts {
-		channelStats = channelModelStatsFromAccountStats(accountStats)
+		channelStats = channelProviderModelStatsFromAccountStats(accountStats)
 		channelStatsDerived = accountStatsDerived
 	}
 	var timeline []TimelinePoint
@@ -1414,8 +1440,13 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	if req.Include.ModelStats {
 		response.ModelStats = buildModelStats(modelStats, prices)
 	}
+	var legacyChannelStats []store.ChannelModelStat
 	if req.Include.ChannelShare {
-		response.ChannelShare = buildChannelShare(channelStats, prices)
+		legacyChannelStats = channelModelStatsFromChannelProviderStats(channelStats)
+		response.ChannelShare = buildChannelShare(legacyChannelStats, prices)
+	}
+	if req.Include.ProviderStats || req.Include.ChannelShare {
+		response.ProviderStats = buildProviderStats(channelStats, prices)
 	}
 	if req.Include.FailureSources {
 		response.FailureSources = buildFailureSources(failureSourceStats)
@@ -1444,6 +1475,9 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 			response.FilterOptions = prebuiltFilterOptions
 			filterOptionsDerived = prebuiltFilterOptionsDerived
 		} else {
+			if needsChannelStats && legacyChannelStats == nil {
+				legacyChannelStats = channelModelStatsFromChannelProviderStats(channelStats)
+			}
 			reuse := filterOptionStats{
 				accountStats:          accountStats,
 				accountStatsAvailable: req.Include.AccountStats,
@@ -1451,8 +1485,8 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 				apiKeyStats:           apiKeyStats,
 				apiKeyStatsAvailable:  req.Include.APIKeyStats,
 				apiKeyStatsDerived:    apiKeyStatsDerived,
-				channelStats:          channelStats,
-				channelStatsAvailable: req.Include.ChannelShare,
+				channelStats:          legacyChannelStats,
+				channelStatsAvailable: needsChannelStats,
 				channelStatsDerived:   channelStatsDerived,
 				modelStats:            modelStats,
 				modelStatsAvailable:   needsModelStats,
@@ -1647,7 +1681,7 @@ func buildAnalyticsCoverage(
 		if req.Include.CredentialStats || req.Include.CredentialTimeline || req.Include.APIKeyTimeline {
 			appendLimitation("credential_metrics_require_raw_events")
 		}
-		identityMetricsRequireRaw := (req.Include.ChannelShare && !sources.ChannelStats) ||
+		identityMetricsRequireRaw := ((req.Include.ChannelShare || req.Include.ProviderStats) && !sources.ChannelStats) ||
 			(req.Include.AccountStats && !sources.AccountStats) ||
 			(req.Include.APIKeyStats && !sources.APIKeyStats)
 		if identityMetricsRequireRaw {
@@ -2357,6 +2391,14 @@ func (s *Service) channelModelStatsWithSource(ctx context.Context, filter store.
 	return rows, false, err
 }
 
+func (s *Service) channelProviderModelStatsWithSource(ctx context.Context, filter store.AnalyticsFilter) ([]store.ChannelProviderModelStat, bool, error) {
+	if rows, available := s.monitoringReader.AccountStats(ctx, filter); available {
+		return channelProviderModelStatsFromAccountStats(rows), true, nil
+	}
+	rows, err := s.store.ChannelProviderModelStatsWithFilter(ctx, filter)
+	return rows, false, err
+}
+
 type channelModelStatKey struct {
 	authIndex        string
 	model            string
@@ -2455,6 +2497,222 @@ func channelModelStatsFromAccountStats(stats []store.AccountModelStat) []store.C
 		right := result[j]
 		return strings.Join([]string{left.AuthIndex, left.Model, left.BillingModel, left.PricingModel, left.ServiceTier}, "\x00") <
 			strings.Join([]string{right.AuthIndex, right.Model, right.BillingModel, right.PricingModel, right.ServiceTier}, "\x00")
+	})
+	return result
+}
+
+type channelProviderModelStatKey struct {
+	authIndex            string
+	authProviderSnapshot string
+	model                string
+	billingModel         string
+	pricingModel         string
+	contextThreshold     int64
+	serviceTier          string
+}
+
+func channelProviderModelStatsFromAccountStats(stats []store.AccountModelStat) []store.ChannelProviderModelStat {
+	grouped := make(map[channelProviderModelStatKey]*store.ChannelProviderModelStat)
+	for _, stat := range stats {
+		key := channelProviderModelStatKey{
+			authIndex:            stat.AuthIndex,
+			authProviderSnapshot: stat.AuthProviderSnapshot,
+			model:                stat.Model,
+			billingModel:         stat.BillingModel,
+			pricingModel:         stat.PricingModel,
+			contextThreshold:     stat.ContextThresholdTokens,
+			serviceTier:          stat.ServiceTier,
+		}
+		entry := grouped[key]
+		if entry == nil {
+			entry = &store.ChannelProviderModelStat{
+				PricingBand:          pricingBandFromAccountStat(stat),
+				AuthIndex:            stat.AuthIndex,
+				AuthProviderSnapshot: stat.AuthProviderSnapshot,
+				Model:                stat.Model,
+				BillingModel:         stat.BillingModel,
+				ServiceTier:          stat.ServiceTier,
+			}
+			grouped[key] = entry
+		}
+		if stat.Source > entry.Source {
+			entry.Source = stat.Source
+		}
+		if stat.AccountSnapshot > entry.AccountSnapshot {
+			entry.AccountSnapshot = stat.AccountSnapshot
+		}
+		if stat.AuthLabelSnapshot > entry.AuthLabelSnapshot {
+			entry.AuthLabelSnapshot = stat.AuthLabelSnapshot
+		}
+		if stat.AuthAccountIDSnapshot > entry.AuthAccountIDSnapshot {
+			entry.AuthAccountIDSnapshot = stat.AuthAccountIDSnapshot
+		}
+		if stat.ExplicitAuthProviderSnapshot > entry.ExplicitAuthProviderSnapshot {
+			entry.ExplicitAuthProviderSnapshot = stat.ExplicitAuthProviderSnapshot
+		}
+		if stat.Provider > entry.Provider {
+			entry.Provider = stat.Provider
+		}
+		entry.Calls += stat.Calls
+		entry.SuccessCalls += stat.SuccessCalls
+		entry.FailureCalls += stat.FailureCalls
+		entry.InputTokens += stat.InputTokens
+		entry.OutputTokens += stat.OutputTokens
+		entry.CachedTokens += stat.CachedTokens
+		entry.CacheReadTokens += stat.CacheReadTokens
+		entry.CacheCreationTokens += stat.CacheCreationTokens
+		entry.LongInputTokens += stat.LongInputTokens
+		entry.LongOutputTokens += stat.LongOutputTokens
+		entry.LongCachedTokens += stat.LongCachedTokens
+		entry.LongCacheReadTokens += stat.LongCacheReadTokens
+		entry.LongCacheCreationTokens += stat.LongCacheCreationTokens
+		entry.TotalTokens += stat.TotalTokens
+		if stat.LastSeenMS > entry.LastSeenMS {
+			entry.LastSeenMS = stat.LastSeenMS
+		}
+		if stat.LatencySamples > 0 {
+			entry.LatencySumMS += stat.LatencySumMS
+			entry.LatencySamples += stat.LatencySamples
+		}
+	}
+
+	result := make([]store.ChannelProviderModelStat, 0, len(grouped))
+	for _, entry := range grouped {
+		if entry.LatencySamples > 0 {
+			entry.AvgLatencyMS.Valid = true
+			entry.AvgLatencyMS.Float64 = float64(entry.LatencySumMS) / float64(entry.LatencySamples)
+		}
+		result = append(result, *entry)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Calls != result[j].Calls {
+			return result[i].Calls > result[j].Calls
+		}
+		left := result[i]
+		right := result[j]
+		if left.AuthIndex != right.AuthIndex {
+			return left.AuthIndex < right.AuthIndex
+		}
+		if left.AuthProviderSnapshot != right.AuthProviderSnapshot {
+			return left.AuthProviderSnapshot < right.AuthProviderSnapshot
+		}
+		if left.Model != right.Model {
+			return left.Model < right.Model
+		}
+		if left.BillingModel != right.BillingModel {
+			return left.BillingModel < right.BillingModel
+		}
+		if left.PricingModel != right.PricingModel {
+			return left.PricingModel < right.PricingModel
+		}
+		if left.ContextThresholdTokens != right.ContextThresholdTokens {
+			return left.ContextThresholdTokens < right.ContextThresholdTokens
+		}
+		return left.ServiceTier < right.ServiceTier
+	})
+	return result
+}
+
+func channelModelStatsFromChannelProviderStats(stats []store.ChannelProviderModelStat) []store.ChannelModelStat {
+	grouped := make(map[channelModelStatKey]*channelModelStatAccumulator)
+	for _, stat := range stats {
+		key := channelModelStatKey{
+			authIndex:        stat.AuthIndex,
+			model:            stat.Model,
+			billingModel:     stat.BillingModel,
+			pricingModel:     stat.PricingModel,
+			contextThreshold: stat.ContextThresholdTokens,
+			serviceTier:      stat.ServiceTier,
+		}
+		entry := grouped[key]
+		if entry == nil {
+			entry = &channelModelStatAccumulator{
+				row: store.ChannelModelStat{
+					PricingBand:  stat.PricingBand,
+					AuthIndex:    stat.AuthIndex,
+					Model:        stat.Model,
+					BillingModel: stat.BillingModel,
+					ServiceTier:  stat.ServiceTier,
+				},
+			}
+			grouped[key] = entry
+		}
+		if stat.Source > entry.row.Source {
+			entry.row.Source = stat.Source
+		}
+		if stat.AccountSnapshot > entry.row.AccountSnapshot {
+			entry.row.AccountSnapshot = stat.AccountSnapshot
+		}
+		if stat.AuthLabelSnapshot > entry.row.AuthLabelSnapshot {
+			entry.row.AuthLabelSnapshot = stat.AuthLabelSnapshot
+		}
+		if stat.AuthAccountIDSnapshot > entry.row.AuthAccountIDSnapshot {
+			entry.row.AuthAccountIDSnapshot = stat.AuthAccountIDSnapshot
+		}
+		if stat.ExplicitAuthProviderSnapshot > entry.explicitAuthProviderSnapshot {
+			entry.explicitAuthProviderSnapshot = stat.ExplicitAuthProviderSnapshot
+		}
+		if stat.Provider > entry.provider {
+			entry.provider = stat.Provider
+		}
+		entry.row.Calls += stat.Calls
+		entry.row.SuccessCalls += stat.SuccessCalls
+		entry.row.FailureCalls += stat.FailureCalls
+		entry.row.InputTokens += stat.InputTokens
+		entry.row.OutputTokens += stat.OutputTokens
+		entry.row.CachedTokens += stat.CachedTokens
+		entry.row.CacheReadTokens += stat.CacheReadTokens
+		entry.row.CacheCreationTokens += stat.CacheCreationTokens
+		entry.row.LongInputTokens += stat.LongInputTokens
+		entry.row.LongOutputTokens += stat.LongOutputTokens
+		entry.row.LongCachedTokens += stat.LongCachedTokens
+		entry.row.LongCacheReadTokens += stat.LongCacheReadTokens
+		entry.row.LongCacheCreationTokens += stat.LongCacheCreationTokens
+		entry.row.TotalTokens += stat.TotalTokens
+		if stat.LatencySamples > 0 {
+			if stat.LatencySumMS != 0 {
+				entry.latencySumMS += stat.LatencySumMS
+			} else if stat.AvgLatencyMS.Valid {
+				entry.latencySumMS += int64(math.Round(stat.AvgLatencyMS.Float64 * float64(stat.LatencySamples)))
+			}
+			entry.row.LatencySamples += stat.LatencySamples
+		}
+	}
+
+	result := make([]store.ChannelModelStat, 0, len(grouped))
+	for _, entry := range grouped {
+		entry.row.AuthProviderSnapshot = entry.explicitAuthProviderSnapshot
+		if entry.row.AuthProviderSnapshot == "" {
+			entry.row.AuthProviderSnapshot = entry.provider
+		}
+		if entry.row.LatencySamples > 0 {
+			entry.row.AvgLatencyMS.Valid = true
+			entry.row.AvgLatencyMS.Float64 = float64(entry.latencySumMS) / float64(entry.row.LatencySamples)
+		}
+		result = append(result, entry.row)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Calls != result[j].Calls {
+			return result[i].Calls > result[j].Calls
+		}
+		left := result[i]
+		right := result[j]
+		if left.AuthIndex != right.AuthIndex {
+			return left.AuthIndex < right.AuthIndex
+		}
+		if left.Model != right.Model {
+			return left.Model < right.Model
+		}
+		if left.BillingModel != right.BillingModel {
+			return left.BillingModel < right.BillingModel
+		}
+		if left.PricingModel != right.PricingModel {
+			return left.PricingModel < right.PricingModel
+		}
+		if left.ContextThresholdTokens != right.ContextThresholdTokens {
+			return left.ContextThresholdTokens < right.ContextThresholdTokens
+		}
+		return left.ServiceTier < right.ServiceTier
 	})
 	return result
 }
@@ -3104,6 +3362,148 @@ func buildChannelShare(stats []store.ChannelModelStat, prices map[string]store.M
 		}
 		result = append(result, entry.row)
 	}
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].Calls != result[j].Calls {
+			return result[i].Calls > result[j].Calls
+		}
+		if result[i].Cost != result[j].Cost {
+			return result[i].Cost > result[j].Cost
+		}
+		return result[i].AuthIndex < result[j].AuthIndex
+	})
+	return result
+}
+
+type providerStatAccumulator struct {
+	row            ProviderStatRow
+	models         map[string]*AccountModelStatRow
+	latencySum     float64
+	latencySamples int64
+}
+
+func buildProviderStats(stats []store.ChannelProviderModelStat, prices map[string]store.ModelPrice) []ProviderStatRow {
+	grouped := make(map[string]*providerStatAccumulator)
+	for _, stat := range stats {
+		provider := normalizeMonitoringProvider(stat.AuthProviderSnapshot)
+		entry := grouped[provider]
+		if entry == nil {
+			entry = &providerStatAccumulator{
+				row: ProviderStatRow{
+					Provider: provider,
+				},
+				models: make(map[string]*AccountModelStatRow),
+			}
+			grouped[provider] = entry
+		}
+		cost := costForChannelProviderStat(stat, prices)
+		addAccountTotals(
+			&entry.row.Calls,
+			&entry.row.SuccessCalls,
+			&entry.row.FailureCalls,
+			&entry.row.InputTokens,
+			&entry.row.OutputTokens,
+			&entry.row.CachedTokens,
+			&entry.row.CacheReadTokens,
+			&entry.row.CacheCreationTokens,
+			&entry.row.TotalTokens,
+			&entry.row.Cost,
+			stat.Calls,
+			stat.SuccessCalls,
+			stat.FailureCalls,
+			stat.InputTokens,
+			stat.OutputTokens,
+			stat.CachedTokens,
+			stat.CacheReadTokens,
+			stat.CacheCreationTokens,
+			stat.TotalTokens,
+			cost,
+		)
+		behaviorModel := stat.BillingModel
+		if strings.TrimSpace(behaviorModel) == "" {
+			behaviorModel = stat.Model
+		}
+		if strings.TrimSpace(behaviorModel) == "" {
+			behaviorModel = "-"
+		}
+		cacheHitTokens, cacheHitInputTokens := usage.CacheHitTotals(
+			behaviorModel,
+			stat.InputTokens,
+			stat.CachedTokens,
+			stat.CacheReadTokens,
+			stat.CacheCreationTokens,
+		)
+		entry.row.CacheHitTokens += cacheHitTokens
+		entry.row.CacheHitInputTokens += cacheHitInputTokens
+		if stat.LastSeenMS > entry.row.LastSeenMS {
+			entry.row.LastSeenMS = stat.LastSeenMS
+		}
+		if stat.LatencySamples > 0 {
+			if stat.LatencySumMS != 0 {
+				entry.latencySum += float64(stat.LatencySumMS)
+			} else if stat.AvgLatencyMS.Valid {
+				entry.latencySum += stat.AvgLatencyMS.Float64 * float64(stat.LatencySamples)
+			}
+			entry.latencySamples += stat.LatencySamples
+		}
+		addAccountModelStat(
+			entry.models,
+			stat.Model,
+			stat.BillingModel,
+			stat.Calls,
+			stat.SuccessCalls,
+			stat.FailureCalls,
+			stat.InputTokens,
+			stat.OutputTokens,
+			stat.CachedTokens,
+			stat.CacheReadTokens,
+			stat.CacheCreationTokens,
+			stat.TotalTokens,
+			cost,
+			stat.LastSeenMS,
+		)
+	}
+
+	result := make([]ProviderStatRow, 0, len(grouped))
+	for _, entry := range grouped {
+		entry.row.SuccessRate = ratio(entry.row.SuccessCalls, entry.row.Calls)
+		entry.row.CacheHitRate = usage.CacheHitRateFromTotals(entry.row.CacheHitTokens, entry.row.CacheHitInputTokens)
+		entry.row.Models = sortedProviderModelStats(entry.models)
+		if entry.latencySamples > 0 {
+			value := entry.latencySum / float64(entry.latencySamples)
+			entry.row.AvgLatencyMS = &value
+			entry.row.LatencySamples = entry.latencySamples
+		}
+		result = append(result, entry.row)
+	}
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].Cost != result[j].Cost {
+			return result[i].Cost > result[j].Cost
+		}
+		if result[i].Calls != result[j].Calls {
+			return result[i].Calls > result[j].Calls
+		}
+		if result[i].LastSeenMS != result[j].LastSeenMS {
+			return result[i].LastSeenMS > result[j].LastSeenMS
+		}
+		return result[i].Provider < result[j].Provider
+	})
+	return result
+}
+
+func sortedProviderModelStats(models map[string]*AccountModelStatRow) []AccountModelStatRow {
+	result := make([]AccountModelStatRow, 0, len(models))
+	for _, model := range models {
+		result = append(result, *model)
+	}
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].Cost != result[j].Cost {
+			return result[i].Cost > result[j].Cost
+		}
+		if result[i].Calls != result[j].Calls {
+			return result[i].Calls > result[j].Calls
+		}
+		return result[i].Model < result[j].Model
+	})
 	return result
 }
 
@@ -4642,6 +5042,23 @@ func costForHeatmapPoint(point store.HeatmapPoint, prices map[string]store.Model
 }
 
 func costForChannelStat(stat store.ChannelModelStat, prices map[string]store.ModelPrice) float64 {
+	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+		PricingModel:            stat.PricingModel,
+		ContextThresholdTokens:  stat.ContextThresholdTokens,
+		InputTokens:             stat.InputTokens,
+		OutputTokens:            stat.OutputTokens,
+		CachedTokens:            stat.CachedTokens,
+		CacheReadTokens:         stat.CacheReadTokens,
+		CacheCreationTokens:     stat.CacheCreationTokens,
+		LongInputTokens:         stat.LongInputTokens,
+		LongOutputTokens:        stat.LongOutputTokens,
+		LongCachedTokens:        stat.LongCachedTokens,
+		LongCacheReadTokens:     stat.LongCacheReadTokens,
+		LongCacheCreationTokens: stat.LongCacheCreationTokens,
+	}, prices)
+}
+
+func costForChannelProviderStat(stat store.ChannelProviderModelStat, prices map[string]store.ModelPrice) float64 {
 	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
