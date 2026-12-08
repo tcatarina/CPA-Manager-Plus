@@ -66,11 +66,38 @@ type BasePriceDraftField =
   | 'cacheRead'
   | 'cacheCreation';
 
-const resolveErrorMessage = (error: unknown, fallback: string) => {
-  const rawMessage = error instanceof Error ? error.message : String(error || fallback);
-  return rawMessage === 'model_price_sync_requires_usage_service'
-    ? 'model_price_sync_requires_usage_service'
-    : rawMessage;
+const resolveModelPriceMutationError = (
+  error: unknown,
+  t: (key: string, options?: Record<string, unknown>) => string,
+  mode: 'save' | 'sync'
+): string => {
+  const code = getUsageServiceErrorCode(error);
+  if (code === 'model_price_structure_locked_by_usage_archive') {
+    return t('model_prices.structure_locked_by_usage_archive');
+  }
+  if (
+    code &&
+    code !== 'request_failed' &&
+    !(mode === 'sync' && code === 'model_price_sync_failed')
+  ) {
+    return t(`usage_service_errors.${code}`, {
+      defaultValue: t('usage_service_errors.request_failed'),
+    });
+  }
+  if (mode === 'save') {
+    if (error instanceof Error && error.message === 'model_price_api_unavailable') {
+      return t('model_prices.save_unavailable');
+    }
+    return t('model_prices.save_failed');
+  }
+
+  const rawMessage =
+    error instanceof Error ? error.message : String(error || t('common.unknown_error'));
+  const detail =
+    rawMessage === 'model_price_sync_requires_usage_service'
+      ? t('usage_stats.model_price_sync_requires_usage_service')
+      : rawMessage;
+  return `${t('usage_stats.model_price_sync_failed')}: ${detail}`;
 };
 
 export function ModelPricesPage() {
@@ -188,15 +215,7 @@ export function ModelPricesPage() {
       });
       showNotification(notification.message, notification.type);
     } catch (error: unknown) {
-      const message = resolveErrorMessage(error, t('common.unknown_error'));
-      showNotification(
-        `${t('usage_stats.model_price_sync_failed')}: ${
-          message === 'model_price_sync_requires_usage_service'
-            ? t('usage_stats.model_price_sync_requires_usage_service')
-            : message
-        }`,
-        'error'
-      );
+      showNotification(resolveModelPriceMutationError(error, t, 'sync'), 'error');
     } finally {
       setSyncing(false);
     }
@@ -207,13 +226,7 @@ export function ModelPricesPage() {
       await setModelPrices(prices);
       return true;
     } catch (error) {
-      const key =
-        getUsageServiceErrorCode(error) === 'model_price_structure_locked_by_usage_archive'
-          ? 'model_prices.structure_locked_by_usage_archive'
-          : error instanceof Error && error.message === 'model_price_api_unavailable'
-            ? 'model_prices.save_unavailable'
-            : 'model_prices.save_failed';
-      showNotification(t(key), 'error');
+      showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
       return false;
     }
   };

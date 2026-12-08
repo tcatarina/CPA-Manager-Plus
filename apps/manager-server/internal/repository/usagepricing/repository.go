@@ -163,6 +163,14 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (Catch
 	}
 	defer r.releaseCatchUp()
 
+	preResult, idle, err := r.catchUpReadOnlyPrecheck(ctx)
+	if err != nil {
+		return CatchUpResult{}, err
+	}
+	if idle {
+		return preResult, nil
+	}
+
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return CatchUpResult{}, err
@@ -185,21 +193,50 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (Catch
 	if err != nil {
 		return CatchUpResult{}, err
 	}
-	rebuildMode := state.StructureRevision != revision ||
-		state.Status == "clearing" || state.Status == "rebuilding" || state.Status == "pending"
-	latestID, err := latestEventID(ctx, tx)
-	if err != nil {
-		return CatchUpResult{}, err
-	}
-	eventSource := "usage_events"
+	rebuildMode := state.StructureRevision != revision || stateRequiresRebuild(state)
+	var deletedRuns []string
+	var projectionCoverID int64
+	var latestID int64
+	txFullVerified := false
 	if rebuildMode {
-		eventSource, latestID, err = retainedPricingRebuildSourceTx(ctx, tx)
+		deletedRuns, err = deletedArchivedRunsTx(ctx, tx)
 		if err != nil {
 			return CatchUpResult{}, fmt.Errorf("cannot rebuild pricing rollups from retained usage history: %w", err)
 		}
+		if len(deletedRuns) > 0 {
+			projectionCoverID, err = validateRetainedProjectionCoverageTx(ctx, tx)
+			if err != nil {
+				return CatchUpResult{}, fmt.Errorf("cannot rebuild pricing rollups from retained usage history: %w", err)
+			}
+			// Verify retained history inside the write transaction before any
+			// revision reset or clearing so concurrent archive/projection writes
+			// cannot slip past a pre-lock check.
+			if stateNeedsStartFullCheck(state, revision) {
+				if err := verifyRetainedPricingRebuildRunsTx(ctx, tx, deletedRuns, projectionCoverID); err != nil {
+					return CatchUpResult{}, fmt.Errorf("cannot rebuild pricing rollups from retained usage history: %w", err)
+				}
+				txFullVerified = true
+			}
+			latestID, err = latestRetainedEventIDTx(ctx, tx, deletedRuns)
+			if err != nil {
+				return CatchUpResult{}, fmt.Errorf("cannot rebuild pricing rollups from retained usage history: %w", err)
+			}
+		} else {
+			latestID, err = latestEventID(ctx, tx)
+			if err != nil {
+				return CatchUpResult{}, err
+			}
+		}
+	} else {
+		latestID, err = latestEventID(ctx, tx)
+		if err != nil {
+			return CatchUpResult{}, err
+		}
 	}
-	rebuilt := (state.Status == "pending" || state.Status == "rebuilding" || state.Status == "clearing") &&
-		state.CoverageEventID < state.TargetEventID
+	if rebuildMode && stateRequiresRebuild(state) && state.TargetEventID < latestID {
+		state.TargetEventID = latestID
+	}
+	rebuilt := stateRequiresRebuild(state) && state.CoverageEventID < state.TargetEventID
 	if state.StructureRevision != revision {
 		if err := resetForRevision(ctx, tx, revision, latestID, nowMS); err != nil {
 			return CatchUpResult{}, err
@@ -220,6 +257,12 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (Catch
 			return CatchUpResult{}, err
 		}
 		if pending {
+			if _, err := tx.ExecContext(ctx, `update usage_pricing_rollup_state set
+				target_event_id = ?, updated_at_ms = ?
+				where rollup_name = ? and structure_revision = ?`,
+				state.TargetEventID, nowMS, RollupName, revision); err != nil {
+				return CatchUpResult{}, err
+			}
 			if err := tx.Commit(); err != nil {
 				return CatchUpResult{}, err
 			}
@@ -231,9 +274,9 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (Catch
 			}, nil
 		}
 		if _, err := tx.ExecContext(ctx, `update usage_pricing_rollup_state set
-			status = 'rebuilding', updated_at_ms = ?, last_error = null
+			status = 'rebuilding', target_event_id = ?, updated_at_ms = ?, last_error = null
 			where rollup_name = ? and structure_revision = ?`,
-			nowMS, RollupName, revision); err != nil {
+			state.TargetEventID, nowMS, RollupName, revision); err != nil {
 			return CatchUpResult{}, err
 		}
 		state.Status = "rebuilding"
@@ -251,11 +294,24 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (Catch
 			return CatchUpResult{}, err
 		}
 	}
-	ids, err := eventIDsThrough(ctx, tx, eventSource, state.BackfillLastEventID, targetEventID, limit)
+
+	var ids []int64
+	hasBatchArchived := false
+	if rebuildMode && len(deletedRuns) > 0 {
+		ids, hasBatchArchived, err = retainedRebuildBatchIDsTx(ctx, tx, deletedRuns, state.BackfillLastEventID, targetEventID, limit)
+	} else {
+		ids, err = liveEventIDsThrough(ctx, tx, state.BackfillLastEventID, targetEventID, limit)
+	}
 	if err != nil {
 		return CatchUpResult{}, err
 	}
 	if len(ids) == 0 {
+		if rebuildMode && len(deletedRuns) > 0 && !txFullVerified {
+			if err := verifyRetainedPricingRebuildRunsTx(ctx, tx, deletedRuns, projectionCoverID); err != nil {
+				return CatchUpResult{}, fmt.Errorf("cannot rebuild pricing rollups from retained usage history: %w", err)
+			}
+			txFullVerified = true
+		}
 		coverageEventID := state.CoverageEventID
 		if targetEventID > coverageEventID {
 			coverageEventID = targetEventID
@@ -295,22 +351,51 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (Catch
 	}
 
 	lastEventID := ids[len(ids)-1]
-	if err := upsertHourlyBatch(ctx, tx, eventSource, revision, state.BackfillLastEventID, lastEventID, nowMS); err != nil {
-		return CatchUpResult{}, err
-	}
-	if err := upsertAccountBatch(ctx, tx, eventSource, revision, state.BackfillLastEventID, lastEventID, nowMS); err != nil {
-		return CatchUpResult{}, err
-	}
-	minBucket, maxBucket, err := batchBucketRange(ctx, tx, eventSource, state.BackfillLastEventID, lastEventID)
-	if err != nil {
-		return CatchUpResult{}, err
-	}
 	pending := lastEventID < targetEventID || latestID > lastEventID
 	status := "ready"
 	if lastEventID < targetEventID && rebuilt {
 		status = "rebuilding"
 	} else if pending {
 		status = "catching_up"
+	}
+	if rebuildMode && len(deletedRuns) > 0 && !txFullVerified {
+		if status != "rebuilding" {
+			// Re-verify full retained history inside the write transaction before
+			// leaving rebuildMode so an external mid-rebuild mutation can never
+			// mark the pricing rollup ready or caught up.
+			if err := verifyRetainedPricingRebuildRunsTx(ctx, tx, deletedRuns, projectionCoverID); err != nil {
+				return CatchUpResult{}, fmt.Errorf("cannot rebuild pricing rollups from retained usage history: %w", err)
+			}
+			txFullVerified = true
+		} else {
+			if err := verifyRetainedPricingRebuildWindowTx(ctx, tx, deletedRuns, projectionCoverID, state.BackfillLastEventID, lastEventID); err != nil {
+				return CatchUpResult{}, fmt.Errorf("cannot rebuild pricing rollups from retained usage history: %w", err)
+			}
+		}
+	}
+
+	batchSource := batchEventSource{
+		sql:         "usage_events",
+		whereClause: "e.id > ? and e.id <= ?",
+		args:        []any{state.BackfillLastEventID, lastEventID},
+	}
+	if hasBatchArchived {
+		sourceSQL, sourceArgs := retainedPricingRebuildBatchSource(state.BackfillLastEventID, lastEventID, projectionCoverID)
+		batchSource = batchEventSource{
+			sql:         sourceSQL,
+			whereClause: "1 = 1",
+			args:        sourceArgs,
+		}
+	}
+	if err := upsertHourlyBatch(ctx, tx, batchSource, revision, nowMS); err != nil {
+		return CatchUpResult{}, err
+	}
+	if err := upsertAccountBatch(ctx, tx, batchSource, revision, nowMS); err != nil {
+		return CatchUpResult{}, err
+	}
+	minBucket, maxBucket, err := batchBucketRange(ctx, tx, batchSource)
+	if err != nil {
+		return CatchUpResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `update usage_pricing_rollup_state set
 		status = ?,
@@ -360,6 +445,67 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (Catch
 		Pending:         pending,
 		Rebuilt:         rebuilt,
 	}, nil
+}
+
+func stateRequiresRebuild(state State) bool {
+	if state.Status == "clearing" || state.Status == "rebuilding" || state.Status == "pending" {
+		return true
+	}
+	return state.Status == "failed" && (state.CoverageEventID == 0 || state.TargetEventID == 0 || state.CoverageEventID < state.TargetEventID)
+}
+
+func stateNeedsStartFullCheck(state State, revision string) bool {
+	return state.StructureRevision != revision ||
+		state.Status == "pending" ||
+		state.Status == "clearing" ||
+		((state.Status == "rebuilding" || state.Status == "failed") &&
+			(state.BackfillLastEventID == 0 || state.TargetEventID == 0 || state.CoverageEventID == 0))
+}
+
+func stateIncompleteForDeletedRaw(state State) bool {
+	if state.Status == "rebuilding" || state.Status == "pending" || state.Status == "failed" {
+		return state.CoverageEventID < state.TargetEventID || state.TargetEventID == 0 || state.CoverageEventID == 0
+	}
+	return false
+}
+
+// catchUpReadOnlyPrecheck inspects rollup state in a read-only snapshot before
+// acquiring SQLite's BEGIN IMMEDIATE write lock so already-ready idle ticks
+// return without taking a write lock.
+func (r *repository) catchUpReadOnlyPrecheck(ctx context.Context) (CatchUpResult, bool, error) {
+	readTx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return CatchUpResult{}, false, err
+	}
+	defer func() { _ = readTx.Rollback() }()
+
+	state, err := stateQuery(ctx, readTx)
+	if err != nil {
+		return CatchUpResult{}, false, err
+	}
+	if state.SchemaVersion != SchemaVersion {
+		return CatchUpResult{}, false, fmt.Errorf("%w: got %d, want %d", ErrUnsupportedSchema, state.SchemaVersion, SchemaVersion)
+	}
+	revision, err := StructureRevision(ctx, readTx)
+	if err != nil {
+		return CatchUpResult{}, false, err
+	}
+	latestLiveID, err := latestEventID(ctx, readTx)
+	if err != nil {
+		return CatchUpResult{}, false, err
+	}
+	if state.Status == "ready" &&
+		state.StructureRevision == revision &&
+		state.LastError == "" &&
+		state.TargetEventID <= state.CoverageEventID &&
+		latestLiveID <= state.CoverageEventID {
+		return CatchUpResult{
+			LastEventID:     state.CoverageEventID,
+			CoverageEventID: state.CoverageEventID,
+			TargetEventID:   state.CoverageEventID,
+		}, true, nil
+	}
+	return CatchUpResult{}, false, nil
 }
 
 func (r *repository) RecordFailure(ctx context.Context, rollupErr error, nowMS int64) error {
@@ -511,14 +657,20 @@ func latestEventID(ctx context.Context, tx *sql.Tx) (int64, error) {
 	return id, nil
 }
 
-func eventIDsThrough(ctx context.Context, tx *sql.Tx, source string, lastEventID, targetEventID int64, limit int) ([]int64, error) {
-	if targetEventID <= lastEventID {
+type batchEventSource struct {
+	sql         string
+	whereClause string
+	args        []any
+}
+
+func liveEventIDsThrough(ctx context.Context, tx *sql.Tx, lastEventID, targetEventID int64, limit int) ([]int64, error) {
+	if targetEventID <= lastEventID || limit <= 0 {
 		return []int64{}, nil
 	}
-	rows, err := tx.QueryContext(ctx, fmt.Sprintf(
-		`select id from %s where id > ? and id <= ? order by id limit ?`,
-		source,
-	), lastEventID, targetEventID, limit)
+	rows, err := tx.QueryContext(ctx,
+		`select id from usage_events where id > ? and id <= ? order by id limit ?`,
+		lastEventID, targetEventID, limit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -534,12 +686,12 @@ func eventIDsThrough(ctx context.Context, tx *sql.Tx, source string, lastEventID
 	return ids, rows.Err()
 }
 
-func batchBucketRange(ctx context.Context, tx *sql.Tx, source string, afterID, throughID int64) (sql.NullInt64, sql.NullInt64, error) {
+func batchBucketRange(ctx context.Context, tx *sql.Tx, source batchEventSource) (sql.NullInt64, sql.NullInt64, error) {
 	var minBucket, maxBucket sql.NullInt64
 	err := tx.QueryRowContext(ctx, fmt.Sprintf(`select
-		min(timestamp_ms - (timestamp_ms %% %d)),
-		max(timestamp_ms - (timestamp_ms %% %d))
-		from %s where id > ? and id <= ?`, hourMS, hourMS, source), afterID, throughID).Scan(&minBucket, &maxBucket)
+		min(e.timestamp_ms - (e.timestamp_ms %% %d)),
+		max(e.timestamp_ms - (e.timestamp_ms %% %d))
+		from %s e where %s`, hourMS, hourMS, source.sql, source.whereClause), source.args...).Scan(&minBucket, &maxBucket)
 	return minBucket, maxBucket, err
 }
 
@@ -593,8 +745,8 @@ func bandedEventsFromSourceCTE(whereClause, source string) string {
 		)`, requestedModelExpression, analyticsModelExpression, analyticsModelExpression, accountKeyExpression, source, whereClause, model.ModelPriceBaseContextThreshold)
 }
 
-func upsertHourlyBatch(ctx context.Context, tx *sql.Tx, source, revision string, afterID, throughID, nowMS int64) error {
-	query := bandedEventsFromSourceCTE("e.id > ? and e.id <= ?", source) + fmt.Sprintf(`
+func upsertHourlyBatch(ctx context.Context, tx *sql.Tx, source batchEventSource, revision string, nowMS int64) error {
+	query := bandedEventsFromSourceCTE(source.whereClause, source.sql) + fmt.Sprintf(`
 	insert into usage_pricing_hourly_rollups_v1 (
 		structure_revision, bucket_ms, model, billing_model, pricing_model,
 		service_tier, context_threshold_tokens, failed, calls,
@@ -660,12 +812,13 @@ func upsertHourlyBatch(ctx context.Context, tx *sql.Tx, source, revision string,
 		usage.LongContextInputTokenThreshold,
 		usage.LongContextInputTokenThreshold,
 	)
-	_, err := tx.ExecContext(ctx, query, afterID, throughID, revision, nowMS)
+	args := append(append([]any{}, source.args...), revision, nowMS)
+	_, err := tx.ExecContext(ctx, query, args...)
 	return err
 }
 
-func upsertAccountBatch(ctx context.Context, tx *sql.Tx, source, revision string, afterID, throughID, nowMS int64) error {
-	query := bandedEventsFromSourceCTE("e.id > ? and e.id <= ?", source) + fmt.Sprintf(`
+func upsertAccountBatch(ctx context.Context, tx *sql.Tx, source batchEventSource, revision string, nowMS int64) error {
+	query := bandedEventsFromSourceCTE(source.whereClause, source.sql) + fmt.Sprintf(`
 	insert into usage_pricing_account_rollups_v1 (
 		structure_revision, account_key, account_snapshot, auth_label_snapshot,
 		auth_provider_snapshot, auth_index, source, source_hash, model,
@@ -747,7 +900,8 @@ func upsertAccountBatch(ctx context.Context, tx *sql.Tx, source, revision string
 		usage.LongContextInputTokenThreshold,
 		usage.LongContextInputTokenThreshold,
 	)
-	_, err := tx.ExecContext(ctx, query, afterID, throughID, revision, nowMS)
+	args := append(append([]any{}, source.args...), revision, nowMS)
+	_, err := tx.ExecContext(ctx, query, args...)
 	return err
 }
 
@@ -784,11 +938,27 @@ func (r *repository) LoadHourlyRowsTx(ctx context.Context, tx *sql.Tx, filter Ho
 		return nil, State{}, false, err
 	}
 	if state.StructureRevision != revision || state.Status == "clearing" {
+		hasDeletedRaw, err := hasDeletedArchivedRawEventsTx(ctx, tx)
+		if err != nil {
+			return nil, State{}, false, err
+		}
+		if hasDeletedRaw {
+			return nil, state, false, nil
+		}
 		grouped := map[hourlyKey]*HourlyRow{}
 		if err := mergeRawHourlyRows(ctx, tx, filter, filter.FromMS, filter.ToMS, 0, false, grouped); err != nil {
 			return nil, State{}, false, err
 		}
 		return sortedHourlyRows(grouped), state, true, nil
+	}
+	if stateIncompleteForDeletedRaw(state) {
+		hasDeletedRaw, err := hasDeletedArchivedRawEventsTx(ctx, tx)
+		if err != nil {
+			return nil, State{}, false, err
+		}
+		if hasDeletedRaw {
+			return nil, state, false, nil
+		}
 	}
 
 	grouped := map[hourlyKey]*HourlyRow{}
@@ -1087,11 +1257,27 @@ func (r *repository) LoadAccountRowsTx(ctx context.Context, tx *sql.Tx, accountK
 		return nil, State{}, false, err
 	}
 	if state.StructureRevision != revision || state.Status == "clearing" {
+		hasDeletedRaw, err := hasDeletedArchivedRawEventsTx(ctx, tx)
+		if err != nil {
+			return nil, State{}, false, err
+		}
+		if hasDeletedRaw {
+			return nil, state, false, nil
+		}
 		grouped := map[accountKey]*AccountRow{}
 		if err := mergeRawAccountRows(ctx, tx, 0, keys, grouped); err != nil {
 			return nil, State{}, false, err
 		}
 		return sortedAccountRows(grouped), state, true, nil
+	}
+	if stateIncompleteForDeletedRaw(state) {
+		hasDeletedRaw, err := hasDeletedArchivedRawEventsTx(ctx, tx)
+		if err != nil {
+			return nil, State{}, false, err
+		}
+		if hasDeletedRaw {
+			return nil, state, false, nil
+		}
 	}
 
 	grouped := map[accountKey]*AccountRow{}

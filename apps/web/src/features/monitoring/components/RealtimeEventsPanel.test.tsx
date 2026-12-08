@@ -116,6 +116,7 @@ type PanelOverrides = {
   eventsTotalCount?: number;
   eventsLoadedCount?: number;
   hasPrices?: boolean;
+  pricingUnavailable?: boolean;
 };
 
 const baseRow = (overrides: Partial<PanelRow> = {}): PanelRow => ({
@@ -190,6 +191,7 @@ const renderPanel = (row: PanelRow, overrides: PanelOverrides = {}) =>
       eventsLoadedCount={overrides.eventsLoadedCount ?? 1}
       overallLoading={false}
       hasPrices={overrides.hasPrices ?? false}
+      pricingUnavailable={overrides.pricingUnavailable}
       accountDisplayMode={overrides.accountDisplayMode ?? 'masked'}
       locale="en-US"
       emptyState={<span>empty</span>}
@@ -822,5 +824,15 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).toContain('API Key: Production Key');
     expect(markup).not.toContain(`<span>h:${validHash}</span>`);
     expect(markup).not.toContain('<span>k:');
+  });
+
+  it('renders unavailable cost marker instead of client-side cost when pricingUnavailable is true', () => {
+    const markup = renderPanel(baseRow({ totalCost: 0.456 }), {
+      hasPrices: true,
+      pricingUnavailable: true,
+    });
+
+    expect(markup).toContain('title="usage_analytics.pricing_unavailable_short">—<');
+    expect(markup).not.toContain('$0.456');
   });
 });

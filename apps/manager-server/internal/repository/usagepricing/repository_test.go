@@ -3,13 +3,17 @@ package usagepricing_test
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	modelpricerepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/modelprice"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagepricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
@@ -656,6 +660,850 @@ func TestPricingAccountRollupSeparatesAnalyticsModelsSharingBillingModel(t *test
 	}
 	if row := byModel["model-b"]; row.BillingModel != "resolved-x" || row.PricingModel != "resolved-x" || row.Calls != 1 || row.TotalTokens != 30 {
 		t.Fatalf("model-b row = %#v", row)
+	}
+}
+
+func TestPricingRollupRebuildRejectsProjectionTimestampMismatch(t *testing.T) {
+	ctx := context.Background()
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	hourMS := int64(3_600_000)
+
+	event := pricingEvent("deleted-timestamp-mismatch", hourMS+1_000, 150)
+	if _, err := st.UsageEvents.InsertBatch(ctx, []usage.Event{event}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	if _, err := st.CatchUpUsageMonitoringProjection(ctx, 10, 10_000); err != nil {
+		t.Fatalf("catch up projection: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 10, 10_000); err != nil {
+		t.Fatalf("initial pricing catch up: %v", err)
+	}
+
+	rawDB, err := sqliterepo.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `pragma foreign_keys = off`); err != nil {
+		t.Fatalf("disable foreign keys: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+	) values (?, 'run-1', 1, 1, ?, 12000, 13000)`, event.EventHash, event.TimestampMS); err != nil {
+		t.Fatalf("insert archive ref: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `delete from usage_events where id = 1`); err != nil {
+		t.Fatalf("delete raw event: %v", err)
+	}
+	// Mutate the retained projection timestamp so it no longer matches the archived ref.
+	if _, err := rawDB.ExecContext(ctx, `update usage_monitoring_event_projection_v1 set timestamp_ms = ? where event_id = 1`, event.TimestampMS+5_000); err != nil {
+		t.Fatalf("mutate projection timestamp: %v", err)
+	}
+
+	// Structural price change must be rejected because VerifyRetainedPricingRebuildSourceTx checks timestamp parity.
+	err = st.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"resolved-model": {
+			Prompt: 2,
+			ContextTiers: []store.ModelPriceContextTier{
+				{ThresholdTokens: 100, Prompt: 4, PromptConfigured: true},
+			},
+		},
+	})
+	if !errors.Is(err, modelpricerepo.ErrStructureChangeAfterRawDeletion) ||
+		!strings.Contains(err.Error(), usagepricing.ErrRetainedPricingHistoryIncomplete.Error()) {
+		t.Fatalf("SaveModelPrices on timestamp mismatch = %v, want ErrStructureChangeAfterRawDeletion wrapping retained pricing incomplete", err)
+	}
+	// Force a stale revision directly to verify CatchUp also rejects timestamp mismatch.
+	if _, err := rawDB.ExecContext(ctx, `update usage_pricing_rollup_state set structure_revision = 'stale-rev' where rollup_name = 'pricing_v1'`); err != nil {
+		t.Fatalf("force stale revision: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 10, 20_000); !errors.Is(err, usagepricing.ErrRetainedPricingHistoryIncomplete) {
+		t.Fatalf("CatchUpUsagePricing on timestamp mismatch = %v, want ErrRetainedPricingHistoryIncomplete", err)
+	}
+}
+
+func TestPricingRollupMultiBatchRebuildChecksWindowAndFinalCompleteness(t *testing.T) {
+	ctx := context.Background()
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	hourMS := int64(3_600_000)
+
+	// Insert 6 events: 1..4 will be archived+deleted across 2 archive runs, 5..6 remain live.
+	events := make([]usage.Event, 0, 6)
+	for i := 1; i <= 6; i++ {
+		events = append(events, pricingEvent(fmt.Sprintf("mb-event-%d", i), hourMS+int64(i)*1_000, 150))
+	}
+	if _, err := st.UsageEvents.InsertBatch(ctx, events); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+	if _, err := st.CatchUpUsageMonitoringProjection(ctx, 10, 10_000); err != nil {
+		t.Fatalf("catch up projection: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 10, 10_000); err != nil {
+		t.Fatalf("initial pricing catch up: %v", err)
+	}
+
+	rawDB, err := sqliterepo.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `pragma foreign_keys = off`); err != nil {
+		t.Fatalf("disable foreign keys: %v", err)
+	}
+	for i := 1; i <= 4; i++ {
+		runID := "run-1"
+		if i > 2 {
+			runID = "run-2"
+		}
+		if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_event_refs (
+			event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+		) values (?, ?, 1, ?, ?, 12000, 13000)`, events[i-1].EventHash, runID, i, events[i-1].TimestampMS); err != nil {
+			t.Fatalf("insert archive ref %d: %v", i, err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `delete from usage_events where id <= 4`); err != nil {
+		t.Fatalf("delete archived raw events: %v", err)
+	}
+
+	// Trigger a structural pricing rebuild.
+	if err := st.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"resolved-model": {
+			Prompt: 1,
+			ContextTiers: []store.ModelPriceContextTier{
+				{ThresholdTokens: 100, Prompt: 2, PromptConfigured: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("save model prices: %v", err)
+	}
+
+	// Batch 1 (limit=2): processes deleted archived IDs [1, 2], remains rebuilding.
+	b1, err := st.CatchUpUsagePricing(ctx, 2, 20_000)
+	if err != nil {
+		t.Fatalf("batch 1 catch up: %v", err)
+	}
+	if b1.Processed != 2 || b1.CoverageEventID != 2 || !b1.Pending || !b1.Rebuilt {
+		t.Fatalf("batch 1 result = %#v, want processed=2 coverage=2 pending rebuilt", b1)
+	}
+
+	// Corrupt projection row 3 (inside batch 2 window) with a timestamp mismatch:
+	// per-batch window check must reject batch 2 without advancing coverage.
+	if _, err := rawDB.ExecContext(ctx, `update usage_monitoring_event_projection_v1 set timestamp_ms = ? where event_id = 3`, events[2].TimestampMS+999); err != nil {
+		t.Fatalf("corrupt row 3 timestamp: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 2, 21_000); !errors.Is(err, usagepricing.ErrRetainedPricingHistoryIncomplete) {
+		t.Fatalf("batch 2 with corrupted window row = %v, want ErrRetainedPricingHistoryIncomplete", err)
+	}
+	stateAfterFailedB2, err := st.UsagePricingState(ctx)
+	if err != nil {
+		t.Fatalf("state after failed batch 2: %v", err)
+	}
+	if stateAfterFailedB2.CoverageEventID != 2 || stateAfterFailedB2.Status != "rebuilding" {
+		t.Fatalf("state after failed batch 2 = %#v, want coverage=2 rebuilding", stateAfterFailedB2)
+	}
+
+	// Restore row 3 so batch 2 ([3, 4]) succeeds cleanly.
+	if _, err := rawDB.ExecContext(ctx, `update usage_monitoring_event_projection_v1 set timestamp_ms = ? where event_id = 3`, events[2].TimestampMS); err != nil {
+		t.Fatalf("restore row 3 timestamp: %v", err)
+	}
+	b2, err := st.CatchUpUsagePricing(ctx, 2, 22_000)
+	if err != nil {
+		t.Fatalf("batch 2 catch up: %v", err)
+	}
+	if b2.Processed != 2 || b2.CoverageEventID != 4 || !b2.Pending {
+		t.Fatalf("batch 2 result = %#v, want processed=2 coverage=4 pending", b2)
+	}
+
+	// Before final live batch ([5, 6]), corrupt earlier already-processed row 1:
+	// final completion gate must run full verification and refuse to mark ready.
+	if _, err := rawDB.ExecContext(ctx, `update usage_monitoring_event_projection_v1 set timestamp_ms = ? where event_id = 1`, events[0].TimestampMS+999); err != nil {
+		t.Fatalf("corrupt earlier row 1: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 2, 23_000); !errors.Is(err, usagepricing.ErrRetainedPricingHistoryIncomplete) {
+		t.Fatalf("final batch with mutated earlier row = %v, want ErrRetainedPricingHistoryIncomplete", err)
+	}
+	stateAfterBlockedFinal, err := st.UsagePricingState(ctx)
+	if err != nil {
+		t.Fatalf("state after blocked final batch: %v", err)
+	}
+	if stateAfterBlockedFinal.Status != "rebuilding" || stateAfterBlockedFinal.CoverageEventID != 4 {
+		t.Fatalf("state after blocked final batch = %#v, want rebuilding coverage=4", stateAfterBlockedFinal)
+	}
+
+	// Restore row 1 and finish final batch ([5, 6]).
+	if _, err := rawDB.ExecContext(ctx, `update usage_monitoring_event_projection_v1 set timestamp_ms = ? where event_id = 1`, events[0].TimestampMS); err != nil {
+		t.Fatalf("restore row 1: %v", err)
+	}
+	b3, err := st.CatchUpUsagePricing(ctx, 2, 24_000)
+	if err != nil {
+		t.Fatalf("final batch catch up: %v", err)
+	}
+	if b3.Processed != 2 || b3.CoverageEventID != 6 || b3.Pending {
+		t.Fatalf("final batch result = %#v, want processed=2 coverage=6 !pending", b3)
+	}
+	rows, state, available, err := st.UsagePricingHourlyRows(ctx, store.UsagePricingHourlyFilter{
+		FromMS: hourMS,
+		ToMS:   hourMS * 2,
+	})
+	if err != nil || !available || state.Status != "ready" {
+		t.Fatalf("load rebuilt hourly rows: available=%v state=%#v err=%v", available, state, err)
+	}
+	if len(rows) != 1 || rows[0].Calls != 6 || rows[0].ContextThresholdTokens != 100 {
+		t.Fatalf("rebuilt hourly rows = %#v, want 1 row with 6 calls at threshold 100", rows)
+	}
+}
+
+func TestLoadRowsReturnsUnavailableOnStaleOrRebuildingStateAfterRawDeletion(t *testing.T) {
+	ctx := context.Background()
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	hourMS := int64(3_600_000)
+
+	first := pricingEvent("deleted-read-1", hourMS+1_000, 150)
+	second := pricingEvent("deleted-read-2", hourMS+2_000, 150)
+	if _, err := st.UsageEvents.InsertBatch(ctx, []usage.Event{first, second}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+	if _, err := st.CatchUpUsageHourlyAggregate(ctx, 10, 10_000); err != nil {
+		t.Fatalf("catch up hourly aggregate: %v", err)
+	}
+	if _, err := st.CatchUpAccountHistoryRollups(ctx, 10, 10_000); err != nil {
+		t.Fatalf("catch up account history: %v", err)
+	}
+	if _, err := st.CatchUpUsageMonitoringProjection(ctx, 10, 10_000); err != nil {
+		t.Fatalf("catch up projection: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 10, 10_000); err != nil {
+		t.Fatalf("initial pricing catch up: %v", err)
+	}
+
+	rawDB, err := sqliterepo.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `pragma foreign_keys = off`); err != nil {
+		t.Fatalf("disable foreign keys: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+	) values (?, 'run-1', 1, 1, ?, 12000, 13000), (?, 'run-1', 1, 2, ?, 12000, 13000)`,
+		first.EventHash, first.TimestampMS, second.EventHash, second.TimestampMS); err != nil {
+		t.Fatalf("insert archive refs: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `delete from usage_events`); err != nil {
+		t.Fatalf("delete raw events: %v", err)
+	}
+
+	// Trigger a revision mismatch (structural price change before CatchUp runs).
+	if err := st.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"resolved-model": {
+			Prompt: 1,
+			ContextTiers: []store.ModelPriceContextTier{
+				{ThresholdTokens: 100, Prompt: 2, PromptConfigured: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("save model prices: %v", err)
+	}
+
+	accountKey := pricingAccountKey("team-a.json", "auth-team-a")
+	filter := store.UsagePricingHourlyFilter{FromMS: hourMS, ToMS: hourMS * 2}
+
+	// Direct LoadHourlyRows/LoadAccountRows must report unavailable rather than
+	// returning empty/underreported rows from depleted usage_events.
+	if rows, _, available, err := st.UsagePricingHourlyRows(ctx, filter); err != nil || available || len(rows) != 0 {
+		t.Fatalf("stale hourly rows after raw deletion = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+	}
+	if rows, _, available, err := st.UsagePricingAccountRows(ctx, []string{accountKey}); err != nil || available || len(rows) != 0 {
+		t.Fatalf("stale account rows after raw deletion = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+	}
+
+	// Store snapshot readers must recover full counts via Load*RowsFromEventsTx.
+	hourlySnap, err := st.LoadUsageHourlyPricingSnapshot(ctx, store.UsageHourlyAggregateFilter{FromMS: hourMS, ToMS: hourMS * 2}, filter)
+	if err != nil || !hourlySnap.PricingAvailable || len(hourlySnap.PricingRows) != 1 || hourlySnap.PricingRows[0].Calls != 2 {
+		t.Fatalf("recovered hourly snapshot = %#v, err=%v, want 2 calls", hourlySnap, err)
+	}
+	acctSnap, err := st.LoadUsagePricingAccountSnapshot(ctx, []string{accountKey})
+	if err != nil || !acctSnap.Available || len(acctSnap.Rows) != 1 || acctSnap.Rows[0].Calls != 2 {
+		t.Fatalf("recovered account snapshot = %#v, err=%v, want 2 calls", acctSnap, err)
+	}
+
+	// Partially rebuild (1 of 2 deleted events): direct loaders must still report unavailable
+	// while snapshot readers recover both calls.
+	if _, err := st.CatchUpUsagePricing(ctx, 1, 20_000); err != nil {
+		t.Fatalf("partial rebuild batch: %v", err)
+	}
+	if rows, _, available, err := st.UsagePricingHourlyRows(ctx, filter); err != nil || available || len(rows) != 0 {
+		t.Fatalf("rebuilding hourly rows after raw deletion = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+	}
+	if rows, _, available, err := st.UsagePricingAccountRows(ctx, []string{accountKey}); err != nil || available || len(rows) != 0 {
+		t.Fatalf("rebuilding account rows after raw deletion = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+	}
+	hourlySnapPartial, err := st.LoadUsageHourlyPricingSnapshot(ctx, store.UsageHourlyAggregateFilter{FromMS: hourMS, ToMS: hourMS * 2}, filter)
+	if err != nil || !hourlySnapPartial.PricingAvailable || len(hourlySnapPartial.PricingRows) != 1 || hourlySnapPartial.PricingRows[0].Calls != 2 {
+		t.Fatalf("recovered hourly snapshot mid-rebuild = %#v, err=%v, want 2 calls", hourlySnapPartial, err)
+	}
+}
+
+func TestPricingRollupIdleCatchUpDoesNotAcquireWriteLock(t *testing.T) {
+	ctx := context.Background()
+	cfg := testutil.NewConfig(t)
+	sqlDB, err := sqliterepo.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+	if _, err := sqlDB.Exec(`pragma busy_timeout = 25`); err != nil {
+		t.Fatalf("set busy timeout: %v", err)
+	}
+	st := store.New(sqlDB)
+
+	if _, err := st.UsageEvents.InsertBatch(ctx, []usage.Event{
+		pricingEvent("idle-lock-free", 3_600_000+1_000, 100),
+	}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 10, 10_000); err != nil {
+		t.Fatalf("initial catch up: %v", err)
+	}
+
+	// Acquire an external write lock on the SQLite database.
+	blockerDB, err := sql.Open("sqlite", cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	t.Cleanup(func() { _ = blockerDB.Close() })
+	lockConn, err := blockerDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("blocker conn: %v", err)
+	}
+	t.Cleanup(func() { _ = lockConn.Close() })
+	if _, err := lockConn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("begin external write lock: %v", err)
+	}
+	defer func() { _, _ = lockConn.ExecContext(ctx, `ROLLBACK`) }()
+
+	// Idle CatchUp must complete cleanly via its read-only precheck without hitting SQLITE_BUSY.
+	res, err := st.CatchUpUsagePricing(ctx, 10, 20_000)
+	if err != nil {
+		t.Fatalf("idle CatchUpUsagePricing unexpectedly hit lock contention: %v", err)
+	}
+	if res.Processed != 0 || res.Pending || res.CoverageEventID != 1 {
+		t.Fatalf("idle CatchUpUsagePricing result = %#v, want processed=0 !pending coverage=1", res)
+	}
+}
+
+func TestPricingRollupZeroTargetMultiBatchRebuildStaysRebuildingAndGuardsReads(t *testing.T) {
+	for _, startStatus := range []string{"pending", "rebuilding", "failed"} {
+		t.Run("start_"+startStatus, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testutil.NewConfig(t)
+			st := testutil.NewStore(t, cfg)
+			hourMS := int64(3_600_000)
+
+			if err := st.SaveModelPrices(ctx, map[string]store.ModelPrice{
+				"resolved-model": {
+					Prompt: 1,
+					ContextTiers: []store.ModelPriceContextTier{
+						{ThresholdTokens: 100, Prompt: 2, PromptConfigured: true},
+					},
+				},
+			}); err != nil {
+				t.Fatalf("save prices: %v", err)
+			}
+
+			// Insert 25 events: IDs 1..18 will be archived and deleted across two runs
+			// (spanning beyond the batch limit of 10), while IDs 19..25 remain live.
+			const totalEvents = 25
+			const archivedCount = 18
+			events := make([]usage.Event, 0, totalEvents)
+			for i := 1; i <= totalEvents; i++ {
+				events = append(events, pricingEvent(fmt.Sprintf("zero-target-%s-%d", startStatus, i), hourMS+int64(i)*1_000, 150))
+			}
+			if _, err := st.UsageEvents.InsertBatch(ctx, events); err != nil {
+				t.Fatalf("insert events: %v", err)
+			}
+			if _, err := st.CatchUpUsageMonitoringProjection(ctx, 100, 10_000); err != nil {
+				t.Fatalf("catch up projection: %v", err)
+			}
+			if _, err := st.CatchUpUsagePricing(ctx, 100, 10_000); err != nil {
+				t.Fatalf("initial pricing catch up: %v", err)
+			}
+
+			rawDB, err := sqliterepo.Open(cfg.DBPath)
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = rawDB.Close() })
+			if _, err := rawDB.ExecContext(ctx, `pragma foreign_keys = off`); err != nil {
+				t.Fatalf("disable foreign keys: %v", err)
+			}
+			for i := 1; i <= archivedCount; i++ {
+				runID := "run-1"
+				if i > 9 {
+					runID = "run-2"
+				}
+				if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_event_refs (
+					event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+				) values (?, ?, 1, ?, ?, 12000, 13000)`, events[i-1].EventHash, runID, i, events[i-1].TimestampMS); err != nil {
+					t.Fatalf("insert archive ref %d: %v", i, err)
+				}
+			}
+			if _, err := rawDB.ExecContext(ctx, `delete from usage_events where id <= ?`, archivedCount); err != nil {
+				t.Fatalf("delete archived raw events: %v", err)
+			}
+
+			accountKey := pricingAccountKey("team-a.json", "auth-team-a")
+			filter := store.UsagePricingHourlyFilter{FromMS: hourMS, ToMS: hourMS * 2}
+
+			// Clear rollups and reset state to failed with coverage=0 first to confirm
+			// Load*RowsTx guards failed-at-zero state when deleted raw history exists.
+			if _, err := rawDB.ExecContext(ctx, `delete from usage_pricing_hourly_rollups_v1`); err != nil {
+				t.Fatalf("clear hourly rollups: %v", err)
+			}
+			if _, err := rawDB.ExecContext(ctx, `delete from usage_pricing_account_rollups_v1`); err != nil {
+				t.Fatalf("clear account rollups: %v", err)
+			}
+			if _, err := rawDB.ExecContext(ctx, `update usage_pricing_rollup_state set
+				status = 'failed', backfill_last_event_id = 0, coverage_event_id = 0, target_event_id = 0, processed_events = 0
+				where rollup_name = 'pricing_v1'`); err != nil {
+				t.Fatalf("set failed zero-coverage state: %v", err)
+			}
+			if rows, _, available, err := st.UsagePricingHourlyRows(ctx, filter); err != nil || available || len(rows) != 0 {
+				t.Fatalf("failed zero-coverage hourly rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+			}
+			if rows, _, available, err := st.UsagePricingAccountRows(ctx, []string{accountKey}); err != nil || available || len(rows) != 0 {
+				t.Fatalf("failed zero-coverage account rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+			}
+
+			// Enter pending/rebuilding/failed with TargetEventID = 0, CoverageEventID = 0, BackfillLastEventID = 0
+			// while keeping structure_revision equal to the active revision. For "failed", exercise the real
+			// RecordUsagePricingFailure transition from a zero-target pending state.
+			if startStatus == "failed" {
+				if _, err := rawDB.ExecContext(ctx, `update usage_pricing_rollup_state set
+					status = 'pending', backfill_last_event_id = 0, coverage_event_id = 0, target_event_id = 0, processed_events = 0
+					where rollup_name = 'pricing_v1'`); err != nil {
+					t.Fatalf("set pending before RecordUsagePricingFailure: %v", err)
+				}
+				if err := st.RecordUsagePricingFailure(ctx, errors.New("transient projection clearing"), 19_000); err != nil {
+					t.Fatalf("record transient pricing failure: %v", err)
+				}
+				failedState, err := st.UsagePricingState(ctx)
+				if err != nil {
+					t.Fatalf("load failed state: %v", err)
+				}
+				if failedState.Status != "failed" || failedState.CoverageEventID != 0 || failedState.TargetEventID != 0 {
+					t.Fatalf("failed state = %#v, want status=failed coverage=0 target=0", failedState)
+				}
+			} else {
+				if _, err := rawDB.ExecContext(ctx, `update usage_pricing_rollup_state set
+					status = ?, backfill_last_event_id = 0, coverage_event_id = 0, target_event_id = 0, processed_events = 0
+					where rollup_name = 'pricing_v1'`, startStatus); err != nil {
+					t.Fatalf("set %s zero-target state: %v", startStatus, err)
+				}
+			}
+			if rows, _, available, err := st.UsagePricingHourlyRows(ctx, filter); err != nil || available || len(rows) != 0 {
+				t.Fatalf("%s zero-target hourly rows = (rows=%#v, available=%v, err=%v), want unavailable", startStatus, rows, available, err)
+			}
+			if rows, _, available, err := st.UsagePricingAccountRows(ctx, []string{accountKey}); err != nil || available || len(rows) != 0 {
+				t.Fatalf("%s zero-target account rows = (rows=%#v, available=%v, err=%v), want unavailable", startStatus, rows, available, err)
+			}
+
+			// Batch 1 (limit=10): IDs 1..10 -> must initialize target=25 and remain in rebuilding.
+			b1, err := st.CatchUpUsagePricing(ctx, 10, 20_000)
+			if err != nil {
+				t.Fatalf("batch 1 catch up: %v", err)
+			}
+			if b1.Processed != 10 || b1.CoverageEventID != 10 || b1.TargetEventID != totalEvents || !b1.Pending || !b1.Rebuilt {
+				t.Fatalf("batch 1 result = %#v, want processed=10 coverage=10 target=%d pending rebuilt", b1, totalEvents)
+			}
+			s1, err := st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatalf("state after batch 1: %v", err)
+			}
+			if s1.Status != "rebuilding" || s1.CoverageEventID != 10 || s1.TargetEventID != totalEvents {
+				t.Fatalf("state after batch 1 = %#v, want rebuilding coverage=10 target=%d", s1, totalEvents)
+			}
+			if rows, _, available, err := st.UsagePricingHourlyRows(ctx, filter); err != nil || available || len(rows) != 0 {
+				t.Fatalf("after batch 1 hourly rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+			}
+			if rows, _, available, err := st.UsagePricingAccountRows(ctx, []string{accountKey}); err != nil || available || len(rows) != 0 {
+				t.Fatalf("after batch 1 account rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+			}
+
+			// Batch 2 (limit=10): IDs 11..20 (archived 11..18 + live 19..20) -> must stay rebuilding.
+			b2, err := st.CatchUpUsagePricing(ctx, 10, 21_000)
+			if err != nil {
+				t.Fatalf("batch 2 catch up: %v", err)
+			}
+			if b2.Processed != 10 || b2.CoverageEventID != 20 || b2.TargetEventID != totalEvents || !b2.Pending || !b2.Rebuilt {
+				t.Fatalf("batch 2 result = %#v, want processed=10 coverage=20 target=%d pending rebuilt", b2, totalEvents)
+			}
+			s2, err := st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatalf("state after batch 2: %v", err)
+			}
+			if s2.Status != "rebuilding" || s2.CoverageEventID != 20 || s2.TargetEventID != totalEvents {
+				t.Fatalf("state after batch 2 = %#v, want rebuilding coverage=20 target=%d", s2, totalEvents)
+			}
+			if rows, _, available, err := st.UsagePricingHourlyRows(ctx, filter); err != nil || available || len(rows) != 0 {
+				t.Fatalf("after batch 2 hourly rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+			}
+			if rows, _, available, err := st.UsagePricingAccountRows(ctx, []string{accountKey}); err != nil || available || len(rows) != 0 {
+				t.Fatalf("after batch 2 account rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+			}
+
+			// Batch 3 (limit=10): IDs 21..25 -> completes rebuild and marks ready.
+			b3, err := st.CatchUpUsagePricing(ctx, 10, 22_000)
+			if err != nil {
+				t.Fatalf("batch 3 catch up: %v", err)
+			}
+			if b3.Processed != 5 || b3.CoverageEventID != totalEvents || b3.TargetEventID != totalEvents || b3.Pending || !b3.Rebuilt {
+				t.Fatalf("batch 3 result = %#v, want processed=5 coverage=%d target=%d !pending rebuilt", b3, totalEvents, totalEvents)
+			}
+			s3, err := st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatalf("state after batch 3: %v", err)
+			}
+			if s3.Status != "ready" || s3.CoverageEventID != totalEvents || s3.TargetEventID != totalEvents {
+				t.Fatalf("state after batch 3 = %#v, want ready coverage=%d target=%d", s3, totalEvents, totalEvents)
+			}
+
+			hourlyRows, _, hourlyAvailable, err := st.UsagePricingHourlyRows(ctx, filter)
+			if err != nil || !hourlyAvailable || len(hourlyRows) != 1 || hourlyRows[0].Calls != totalEvents || hourlyRows[0].ContextThresholdTokens != 100 {
+				t.Fatalf("completed hourly rows = (available=%v, err=%v, rows=%#v), want %d calls at threshold 100", hourlyAvailable, err, hourlyRows, totalEvents)
+			}
+			accountRows, _, accountAvailable, err := st.UsagePricingAccountRows(ctx, []string{accountKey})
+			if err != nil || !accountAvailable || len(accountRows) != 1 || accountRows[0].Calls != totalEvents || accountRows[0].ContextThresholdTokens != 100 {
+				t.Fatalf("completed account rows = (available=%v, err=%v, rows=%#v), want %d calls at threshold 100", accountAvailable, err, accountRows, totalEvents)
+			}
+		})
+	}
+}
+
+func TestPricingRollupPrecheckSnapshotDriftRejectsBeforeReset(t *testing.T) {
+	cases := []struct {
+		name       string
+		setupSQL   string
+		triggerSQL string
+	}{
+		{
+			name: "projection status degraded and row timestamp corrupted",
+			triggerSQL: `
+				update usage_monitoring_rollup_state set status = 'rebuilding' where rollup_name = 'projection_v1';
+				update usage_monitoring_event_projection_v1 set timestamp_ms = timestamp_ms + 999 where event_id = 2;
+			`,
+		},
+		{
+			name: "projection coverage degraded below deleted archive ref",
+			triggerSQL: `
+				update usage_monitoring_rollup_state set coverage_event_id = 0 where rollup_name = 'projection_v1';
+			`,
+		},
+		{
+			name: "new deleted archive run without projection row",
+			setupSQL: `
+				insert into usage_archive_event_refs (
+					event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+				) values ('missing-after-precheck', 'run-2', 1, 99, 3609000, 25000, null);
+			`,
+			triggerSQL: `
+				update usage_archive_event_refs set raw_deleted_at_ms = 26000 where run_id = 'run-2';
+			`,
+		},
+		{
+			name: "same archive run newly deleted ref without projection row",
+			setupSQL: `
+				insert into usage_archive_event_refs (
+					event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+				) values ('missing-in-existing-run', 'run-1', 1, 99, 3609000, 25000, null);
+			`,
+			triggerSQL: `
+				update usage_archive_event_refs set raw_deleted_at_ms = 26000 where event_hash = 'missing-in-existing-run';
+			`,
+		},
+		{
+			name: "projection row timestamp corrupted with unchanged state metadata",
+			triggerSQL: `
+				update usage_monitoring_event_projection_v1 set timestamp_ms = timestamp_ms + 999 where event_id = 2;
+			`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testutil.NewConfig(t)
+			st := testutil.NewStore(t, cfg)
+			hourMS := int64(3_600_000)
+			threshold := func(value int64) store.ModelPrice {
+				return store.ModelPrice{
+					Prompt: 1,
+					ContextTiers: []store.ModelPriceContextTier{
+						{ThresholdTokens: value, Prompt: 2, PromptConfigured: true},
+					},
+				}
+			}
+
+			// Build revision A, archive and delete both events, then build revision B so
+			// both revisions have stored rows and switching back to revision A requires clearing.
+			if err := st.SaveModelPrices(ctx, map[string]store.ModelPrice{"resolved-model": threshold(100)}); err != nil {
+				t.Fatalf("save prices A: %v", err)
+			}
+			events := []usage.Event{
+				pricingEvent("drift-event-1", hourMS+1_000, 150),
+				pricingEvent("drift-event-2", hourMS+2_000, 150),
+			}
+			if _, err := st.UsageEvents.InsertBatch(ctx, events); err != nil {
+				t.Fatalf("insert events: %v", err)
+			}
+			if _, err := st.CatchUpUsageMonitoringProjection(ctx, 10, 10_000); err != nil {
+				t.Fatalf("catch up projection: %v", err)
+			}
+			if _, err := st.CatchUpUsagePricing(ctx, 10, 10_000); err != nil {
+				t.Fatalf("build pricing revision A: %v", err)
+			}
+			stateRevA, err := st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatalf("read revision A state: %v", err)
+			}
+
+			rawDB, err := sqliterepo.Open(cfg.DBPath)
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = rawDB.Close() })
+			if _, err := rawDB.ExecContext(ctx, `pragma foreign_keys = off`); err != nil {
+				t.Fatalf("disable foreign keys: %v", err)
+			}
+			for i, ev := range events {
+				if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_event_refs (
+					event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+				) values (?, 'run-1', 1, ?, ?, 12000, 13000)`, ev.EventHash, i+1, ev.TimestampMS); err != nil {
+					t.Fatalf("insert archive ref %d: %v", i+1, err)
+				}
+			}
+			if _, err := rawDB.ExecContext(ctx, `delete from usage_events`); err != nil {
+				t.Fatalf("delete archived raw events: %v", err)
+			}
+			if tc.setupSQL != "" {
+				if _, err := rawDB.ExecContext(ctx, tc.setupSQL); err != nil {
+					t.Fatalf("run drift setup SQL: %v", err)
+				}
+			}
+
+			if err := st.SaveModelPrices(ctx, map[string]store.ModelPrice{"resolved-model": threshold(200)}); err != nil {
+				t.Fatalf("save prices B: %v", err)
+			}
+			if _, err := st.CatchUpUsagePricing(ctx, 10, 20_000); err != nil {
+				t.Fatalf("build pricing revision B: %v", err)
+			}
+			stateRevB, err := st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatalf("read revision B state: %v", err)
+			}
+			if stateRevB.StructureRevision == stateRevA.StructureRevision {
+				t.Fatalf("expected distinct structure revisions, got %q", stateRevB.StructureRevision)
+			}
+
+			// Restore revision A while projection is healthy: the trigger mutates retained
+			// history at the start of the write transaction before stateQuery,
+			// resetForRevision, or clearRevisionRowsBatch.
+			if err := st.SaveModelPrices(ctx, map[string]store.ModelPrice{"resolved-model": threshold(100)}); err != nil {
+				t.Fatalf("restore prices A: %v", err)
+			}
+			const driftNowMS = int64(30_000)
+			if _, err := rawDB.ExecContext(ctx, fmt.Sprintf(`create trigger test_pricing_precheck_drift
+				before update of last_run_started_at_ms on usage_pricing_rollup_state
+				when new.rollup_name = 'pricing_v1' and new.last_run_started_at_ms = %d
+				begin
+					%s
+				end`, driftNowMS, tc.triggerSQL)); err != nil {
+				t.Fatalf("create drift trigger: %v", err)
+			}
+			defer func() {
+				_, _ = rawDB.ExecContext(ctx, `drop trigger if exists test_pricing_precheck_drift`)
+			}()
+
+			// Limit=1 would otherwise commit status='clearing' after deleting one revA row
+			// if precheckFullVerified bypassed in-tx verification despite snapshot drift.
+			if _, err := st.CatchUpUsagePricing(ctx, 1, driftNowMS); !errors.Is(err, usagepricing.ErrRetainedPricingHistoryIncomplete) {
+				t.Fatalf("CatchUpUsagePricing with drifted snapshot = %v, want ErrRetainedPricingHistoryIncomplete", err)
+			}
+
+			stateAfterDrift, err := st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatalf("read state after drifted catch up: %v", err)
+			}
+			if stateAfterDrift.StructureRevision != stateRevB.StructureRevision ||
+				stateAfterDrift.Status != "ready" ||
+				stateAfterDrift.CoverageEventID != 2 {
+				t.Fatalf("drifted catch up mutated state before verification: got %#v, want revision=%q ready coverage=2",
+					stateAfterDrift, stateRevB.StructureRevision)
+			}
+			var revAHourlyCount, revAAccountCount int
+			if err := rawDB.QueryRowContext(ctx, `select count(*) from usage_pricing_hourly_rollups_v1 where structure_revision = ?`, stateRevA.StructureRevision).Scan(&revAHourlyCount); err != nil {
+				t.Fatalf("count revA hourly rows: %v", err)
+			}
+			if err := rawDB.QueryRowContext(ctx, `select count(*) from usage_pricing_account_rollups_v1 where structure_revision = ?`, stateRevA.StructureRevision).Scan(&revAAccountCount); err != nil {
+				t.Fatalf("count revA account rows: %v", err)
+			}
+			if revAHourlyCount != 1 || revAAccountCount != 1 {
+				t.Fatalf("drifted catch up partially cleared revA rows: hourly=%d account=%d, want 1 and 1", revAHourlyCount, revAAccountCount)
+			}
+
+			// Without drift, CatchUp proceeds and completes cleanly.
+			if _, err := rawDB.ExecContext(ctx, `drop trigger test_pricing_precheck_drift`); err != nil {
+				t.Fatalf("drop drift trigger: %v", err)
+			}
+			if _, err := st.CatchUpUsagePricing(ctx, 10, 40_000); err != nil {
+				t.Fatalf("clean catch up after dropping drift trigger: %v", err)
+			}
+			stateFinal, err := st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatalf("read final state: %v", err)
+			}
+			if stateFinal.StructureRevision != stateRevA.StructureRevision || stateFinal.Status != "ready" || stateFinal.CoverageEventID != 2 {
+				t.Fatalf("final state = %#v, want revision=%q ready coverage=2", stateFinal, stateRevA.StructureRevision)
+			}
+		})
+	}
+}
+
+func TestPricingRollupFailedPositiveCoverageZeroTargetRebuildsRetainedHistory(t *testing.T) {
+	ctx := context.Background()
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	hourMS := int64(3_600_000)
+
+	if err := st.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"resolved-model": {
+			Prompt: 1,
+			ContextTiers: []store.ModelPriceContextTier{
+				{ThresholdTokens: 100, Prompt: 2, PromptConfigured: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("save prices: %v", err)
+	}
+
+	// Seed events 1..10 into both projection and pricing rollups.
+	const initialCount = 10
+	const archivedCount = 20
+	const totalCount = 25
+	events := make([]usage.Event, 0, totalCount)
+	for i := 1; i <= totalCount; i++ {
+		events = append(events, pricingEvent(fmt.Sprintf("failed-pos-cov-%d", i), hourMS+int64(i)*1_000, 150))
+	}
+	if _, err := st.UsageEvents.InsertBatch(ctx, events[:initialCount]); err != nil {
+		t.Fatalf("insert initial events: %v", err)
+	}
+	if _, err := st.CatchUpUsageMonitoringProjection(ctx, 100, 10_000); err != nil {
+		t.Fatalf("catch up initial projection: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 100, 10_000); err != nil {
+		t.Fatalf("catch up initial pricing: %v", err)
+	}
+
+	// Insert events 11..25 and advance only the monitoring projection; then archive
+	// and delete raw events 1..20 so 11..20 exist only in retained history while
+	// 21..25 remain live.
+	if _, err := st.UsageEvents.InsertBatch(ctx, events[initialCount:]); err != nil {
+		t.Fatalf("insert remaining events: %v", err)
+	}
+	if _, err := st.CatchUpUsageMonitoringProjection(ctx, 100, 11_000); err != nil {
+		t.Fatalf("catch up full projection: %v", err)
+	}
+
+	rawDB, err := sqliterepo.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `pragma foreign_keys = off`); err != nil {
+		t.Fatalf("disable foreign keys: %v", err)
+	}
+	for i := 1; i <= archivedCount; i++ {
+		if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_event_refs (
+			event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+		) values (?, 'run-1', 1, ?, ?, 12000, 13000)`, events[i-1].EventHash, i, events[i-1].TimestampMS); err != nil {
+			t.Fatalf("insert archive ref %d: %v", i, err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `delete from usage_events where id <= ?`, archivedCount); err != nil {
+		t.Fatalf("delete archived raw events: %v", err)
+	}
+
+	// Persist failed state with positive coverage=10 and target_event_id=0.
+	if _, err := rawDB.ExecContext(ctx, `update usage_pricing_rollup_state set
+		status = 'failed', backfill_last_event_id = ?, coverage_event_id = ?, target_event_id = 0, last_error = 'interrupted'
+		where rollup_name = 'pricing_v1'`, initialCount, initialCount); err != nil {
+		t.Fatalf("set failed positive-coverage zero-target state: %v", err)
+	}
+
+	accountKey := pricingAccountKey("team-a.json", "auth-team-a")
+	filter := store.UsagePricingHourlyFilter{FromMS: hourMS, ToMS: hourMS * 2}
+	if rows, _, available, err := st.UsagePricingHourlyRows(ctx, filter); err != nil || available || len(rows) != 0 {
+		t.Fatalf("failed positive-coverage zero-target hourly rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+	}
+	if rows, _, available, err := st.UsagePricingAccountRows(ctx, []string{accountKey}); err != nil || available || len(rows) != 0 {
+		t.Fatalf("failed positive-coverage zero-target account rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+	}
+
+	// First batch of 5 must process retained-only events 11..15, stay rebuilding,
+	// and keep direct rollup reads guarded.
+	res1, err := st.CatchUpUsagePricing(ctx, 5, 20_000)
+	if err != nil {
+		t.Fatalf("first recovery batch: %v", err)
+	}
+	if !res1.Pending || !res1.Rebuilt || res1.CoverageEventID != 15 || res1.TargetEventID != totalCount {
+		t.Fatalf("first recovery batch result = %#v, want pending rebuilt coverage=15 target=%d", res1, totalCount)
+	}
+	stateMid, err := st.UsagePricingState(ctx)
+	if err != nil {
+		t.Fatalf("read mid-recovery state: %v", err)
+	}
+	if stateMid.Status != "rebuilding" || stateMid.CoverageEventID != 15 || stateMid.TargetEventID != totalCount {
+		t.Fatalf("mid-recovery state = %#v, want rebuilding coverage=15 target=%d", stateMid, totalCount)
+	}
+	if rows, _, available, err := st.UsagePricingHourlyRows(ctx, filter); err != nil || available || len(rows) != 0 {
+		t.Fatalf("mid-recovery hourly rows = (rows=%#v, available=%v, err=%v), want unavailable", rows, available, err)
+	}
+
+	// Large batch finishes retained 16..20 and live 21..25 without skipping any event.
+	res2, err := st.CatchUpUsagePricing(ctx, 100, 21_000)
+	if err != nil {
+		t.Fatalf("final recovery batch: %v", err)
+	}
+	if res2.Pending || res2.CoverageEventID != totalCount || res2.TargetEventID != totalCount {
+		t.Fatalf("final recovery batch result = %#v, want complete coverage=%d target=%d", res2, totalCount, totalCount)
+	}
+
+	stateFinal, err := st.UsagePricingState(ctx)
+	if err != nil {
+		t.Fatalf("read final state: %v", err)
+	}
+	if stateFinal.Status != "ready" || stateFinal.CoverageEventID != totalCount || stateFinal.TargetEventID != totalCount {
+		t.Fatalf("final state = %#v, want ready coverage=%d target=%d", stateFinal, totalCount, totalCount)
+	}
+
+	hourlyRows, _, available, err := st.UsagePricingHourlyRows(ctx, filter)
+	if err != nil || !available || len(hourlyRows) != 1 {
+		t.Fatalf("final hourly rows = (rows=%#v, available=%v, err=%v), want 1 available row", hourlyRows, available, err)
+	}
+	if hourlyRows[0].Calls != totalCount || hourlyRows[0].ContextThresholdTokens != 100 {
+		t.Fatalf("final hourly row = %#v, want Calls=%d at threshold 100 (retained-only events 11..20 must be included)", hourlyRows[0], totalCount)
+	}
+	accountRows, _, available, err := st.UsagePricingAccountRows(ctx, []string{accountKey})
+	if err != nil || !available || len(accountRows) != 1 {
+		t.Fatalf("final account rows = (rows=%#v, available=%v, err=%v), want 1 available row", accountRows, available, err)
+	}
+	if accountRows[0].Calls != totalCount || accountRows[0].ContextThresholdTokens != 100 {
+		t.Fatalf("final account row = %#v, want Calls=%d at threshold 100", accountRows[0], totalCount)
 	}
 }
 

@@ -99,4 +99,43 @@ describe('ApiKeySummaryPanel', () => {
       renderer.root.findAllByType('button').some((node) => node.props['aria-label'] === 'Copy')
     ).toBe(false);
   });
+
+  it('displays unavailable cost marker instead of $0.00 when pricingUnavailable is true', () => {
+    const renderer = renderPanel(createRow({ totalCost: 0 }));
+    act(() => {
+      renderer.update(
+        <ApiKeySummaryPanel
+          rows={[createRow({ totalCost: 0 })]}
+          columns={[
+            { key: 'api-key', label: 'API Key' },
+            { key: 'estimated-cost', label: 'Estimated Cost' },
+          ]}
+          pagination={{
+            currentPage: 1,
+            totalPages: 1,
+            pageItems: [createRow({ totalCost: 0 })],
+            startItem: 1,
+            endItem: 1,
+          }}
+          expandedApiKeys={{}}
+          hasPrices
+          pricingUnavailable
+          locale="en-US"
+          pageSize={10}
+          pageSizeOptions={[10]}
+          emptyState="Empty"
+          t={t}
+          onToggleApiKey={vi.fn()}
+          onPageChange={vi.fn()}
+          onPageSizeChange={vi.fn()}
+        />
+      );
+    });
+
+    const text = renderer.root
+      .findAll((node) => node.type === 'td')
+      .map((td) => td.children.join(''));
+    expect(text).toContain('—');
+    expect(text).not.toContain('$0.00');
+  });
 });

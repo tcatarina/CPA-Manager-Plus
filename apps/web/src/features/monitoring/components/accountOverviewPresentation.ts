@@ -4,7 +4,7 @@ import type { MonitoringAccountQuotaProvider } from '@/features/monitoring/accou
 import type { MonitoringAccountRow } from '@/features/monitoring/hooks/useMonitoringData';
 import type { QuotaModelScope, QuotaResetAccuracy } from '@/types';
 import { formatQuotaResetTime, type QuotaResetTimeFormatOptions } from '@/utils/quota/formatters';
-import { formatCompactNumber, formatUsd } from '@/utils/usage';
+import { formatCompactNumber, formatUsd, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
 import styles from '../MonitoringCenterPage.module.scss';
 
 export type AccountQuotaWindow = {
@@ -52,6 +52,7 @@ export type AccountSummaryMetric = {
   label: string;
   fullLabel?: string;
   value: string;
+  valueTitle?: string;
   valueClassName?: string;
 };
 
@@ -177,7 +178,8 @@ export const buildAccountSummaryMetrics = (
   row: MonitoringAccountRow,
   hasPrices: boolean,
   locale: string,
-  t: TFunction
+  t: TFunction,
+  pricingUnavailable = false
 ): AccountSummaryMetric[] => [
   {
     key: 'total-calls',
@@ -238,7 +240,12 @@ export const buildAccountSummaryMetrics = (
     key: 'estimated-cost',
     label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
     fullLabel: t('monitoring.estimated_cost'),
-    value: hasPrices ? formatUsd(row.totalCost) : '--',
+    value: pricingUnavailable
+      ? UNAVAILABLE_COST_DISPLAY
+      : hasPrices
+        ? formatUsd(row.totalCost)
+        : '--',
+    valueTitle: pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined,
   },
   {
     key: 'latest-request-time',

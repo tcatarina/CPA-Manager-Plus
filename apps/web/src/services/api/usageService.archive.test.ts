@@ -1,4 +1,4 @@
-import axios, { AxiosHeaders, type AxiosResponse } from 'axios';
+import axios, { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/features/demo/demoMode', async (importOriginal) => ({
@@ -201,6 +201,74 @@ describe('usage maintenance capability probe', () => {
     ]) {
       expect(getUsageServiceErrorCode({ code })).toBe(code);
     }
+  });
+
+  it('extracts model_price_structure_locked_by_usage_archive across direct, wrapped, and stringified 409 payloads', async () => {
+    const lockedCode = 'model_price_structure_locked_by_usage_archive';
+    const axios409 = new AxiosError(
+      'Request failed with status code 409',
+      'ERR_BAD_REQUEST',
+      undefined,
+      undefined,
+      {
+        data: { error: 'structure locked', code: lockedCode },
+        status: 409,
+        statusText: 'Conflict',
+        headers: {},
+        config: { headers: new AxiosHeaders() },
+      }
+    );
+
+    expect(getUsageServiceErrorCode(axios409)).toBe(lockedCode);
+    expect(getUsageServiceErrorCode({ response: { status: 409, data: { code: lockedCode } } })).toBe(
+      lockedCode
+    );
+    expect(
+      getUsageServiceErrorCode({
+        response: { status: 409, data: JSON.stringify({ code: lockedCode, error: 'locked' }) },
+      })
+    ).toBe(lockedCode);
+    expect(getUsageServiceErrorCode(JSON.stringify({ code: lockedCode }))).toBe(lockedCode);
+    expect(
+      getUsageServiceErrorCode(
+        Object.assign(new Error('wrapped'), {
+          cause: Object.assign(new Error('structure locked'), { code: lockedCode, status: 409 }),
+        })
+      )
+    ).toBe(lockedCode);
+
+    post.mockRejectedValueOnce(axios409);
+    await expect(
+      usageServiceApi.syncModelPrices('http://manager.local:18317', 'admin-key', ['gpt-5'])
+    ).rejects.toMatchObject({
+      name: 'UsageServiceApiError',
+      status: 409,
+      code: lockedCode,
+    });
+  });
+
+  it('does not misclassify CPA ApiError HTTP 401 as invalid_admin_key while preserving UsageServiceApiError status fallback', () => {
+    const cpaUnauthorizedError = Object.assign(new Error('invalid management key'), {
+      name: 'ApiError',
+      status: 401,
+      code: 'ERR_BAD_REQUEST',
+      data: { error: 'invalid management key' },
+    });
+    expect(getUsageServiceErrorCode(cpaUnauthorizedError)).toBe('');
+
+    const usageServiceUnauthorizedError = Object.assign(new Error('unauthorized'), {
+      name: 'UsageServiceApiError',
+      status: 401,
+    });
+    expect(getUsageServiceErrorCode(usageServiceUnauthorizedError)).toBe('invalid_admin_key');
+
+    const apiErrorWithUsageServicePayload = Object.assign(new Error('invalid admin key'), {
+      name: 'ApiError',
+      status: 401,
+      code: 'ERR_BAD_REQUEST',
+      data: { code: 'invalid_admin_key' },
+    });
+    expect(getUsageServiceErrorCode(apiErrorWithUsageServicePayload)).toBe('invalid_admin_key');
   });
 
   it('keeps long-running archive actions unbounded while forwarding cancellation', async () => {
