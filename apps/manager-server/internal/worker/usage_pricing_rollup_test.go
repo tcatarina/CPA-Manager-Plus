@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
@@ -241,6 +242,257 @@ func TestUsagePricingRollupWorkerRecordsFailure(t *testing.T) {
 	}
 	if ctx.Err() != nil {
 		t.Fatalf("worker failure unexpectedly canceled context: %v", ctx.Err())
+	}
+}
+
+func TestUsagePricingRollupWorkerYieldsAndBacksOffOnSQLiteBusy(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	sqlDB, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+	if _, err := sqlDB.Exec(`pragma busy_timeout = 25`); err != nil {
+		t.Fatalf("set busy timeout: %v", err)
+	}
+	db := store.New(sqlDB)
+	ctx := context.Background()
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		usagePricingRollupWorkerEvent("usage-pricing-worker-busy", 1_800_000_000_000, 10),
+	}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+
+	// Hold a real concurrent SQLite write lock from a second connection so
+	// every derived rollup write encounters SQLITE_BUSY.
+	blockerDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	t.Cleanup(func() { _ = blockerDB.Close() })
+	lockConn, err := blockerDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("blocker conn: %v", err)
+	}
+	t.Cleanup(func() { _ = lockConn.Close() })
+	if _, err := lockConn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("acquire external write lock: %v", err)
+	}
+
+	worker := NewUsagePricingRollupWorker(db)
+	for attempt := 1; attempt <= maxConsecutiveBusyContinues; attempt++ {
+		if !worker.catchUp(ctx) {
+			t.Fatalf("busy attempt %d unexpectedly backed off early (streak=%d)", attempt, worker.busyStreak)
+		}
+	}
+	if worker.catchUp(ctx) {
+		t.Fatalf("sustained busy attempt %d should back off until next check interval", maxConsecutiveBusyContinues+1)
+	}
+
+	// Transient SQLITE_BUSY must not permanently mark the pricing rollup failed.
+	stateDuringBusy, err := db.UsagePricingState(ctx)
+	if err != nil {
+		t.Fatalf("pricing state during busy: %v", err)
+	}
+	if stateDuringBusy.Status == "failed" {
+		t.Fatalf("busy contention marked pricing state failed: %#v", stateDuringBusy)
+	}
+
+	if _, err := lockConn.ExecContext(ctx, `ROLLBACK`); err != nil {
+		t.Fatalf("release external write lock: %v", err)
+	}
+
+	// Once contention clears, the worker resets its busy streak and catches up cleanly.
+	for range 5 {
+		if !worker.catchUp(ctx) {
+			break
+		}
+	}
+	if worker.busyStreak != 0 {
+		t.Fatalf("busyStreak after recovery = %d, want 0", worker.busyStreak)
+	}
+	stateAfter, err := db.UsagePricingState(ctx)
+	if err != nil {
+		t.Fatalf("pricing state after recovery: %v", err)
+	}
+	if stateAfter.Status != "ready" || stateAfter.CoverageEventID != 1 {
+		t.Fatalf("recovered pricing state = %#v, want ready coverage=1", stateAfter)
+	}
+}
+
+func TestUsagePricingRollupWorkerBusyBackoffNotResetByIdlePricingPrecheck(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	sqlDB, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+	if _, err := sqlDB.Exec(`pragma busy_timeout = 25`); err != nil {
+		t.Fatalf("set busy timeout: %v", err)
+	}
+	db := store.New(sqlDB)
+	ctx := context.Background()
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		usagePricingRollupWorkerEvent("usage-pricing-worker-idle-busy", 1_800_000_000_000, 10),
+	}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	// Catch up ONLY pricing so its read-only precheck returns idle
+	// (Processed: 0, ContinueSoon: false, err: nil) while sibling monitoring tasks need writes.
+	if _, err := db.CatchUpUsagePricing(ctx, 10, 10_000); err != nil {
+		t.Fatalf("catch up pricing: %v", err)
+	}
+
+	blockerDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	t.Cleanup(func() { _ = blockerDB.Close() })
+	lockConn, err := blockerDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("blocker conn: %v", err)
+	}
+	t.Cleanup(func() { _ = lockConn.Close() })
+	if _, err := lockConn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("acquire external write lock: %v", err)
+	}
+
+	worker := NewUsagePricingRollupWorker(db)
+	// Start at the last task so attempt 1 hits SQLITE_BUSY and attempt 2 runs
+	// idle pricing precheck immediately before sibling monitoring projection hits SQLITE_BUSY.
+	worker.nextTask = usageDerivedCodexLegacyIdentityTask
+	for attempt := 1; attempt <= maxConsecutiveBusyContinues; attempt++ {
+		if !worker.catchUp(ctx) {
+			t.Fatalf("busy attempt %d unexpectedly backed off early (streak=%d)", attempt, worker.busyStreak)
+		}
+		if worker.busyStreak != attempt {
+			t.Fatalf("busy attempt %d streak = %d, want %d (idle pricing precheck must not reset busyStreak)", attempt, worker.busyStreak, attempt)
+		}
+	}
+	for extra := 1; extra <= 3; extra++ {
+		wantStreak := maxConsecutiveBusyContinues + extra
+		if worker.catchUp(ctx) {
+			t.Fatalf("sustained busy attempt %d should stay backed off (streak=%d)", wantStreak, worker.busyStreak)
+		}
+		if worker.busyStreak != wantStreak {
+			t.Fatalf("sustained busy attempt %d streak = %d, want %d", wantStreak, worker.busyStreak, wantStreak)
+		}
+	}
+
+	if _, err := lockConn.ExecContext(ctx, `ROLLBACK`); err != nil {
+		t.Fatalf("release external write lock: %v", err)
+	}
+
+	for range 5 {
+		if !worker.catchUp(ctx) {
+			break
+		}
+	}
+	if worker.busyStreak != 0 {
+		t.Fatalf("busyStreak after recovery = %d, want 0", worker.busyStreak)
+	}
+	for _, rollupName := range []string{"projection_v1", "metadata_v1", "stats_v1", "codex_legacy_identity_v1"} {
+		state, err := db.UsageMonitoringState(ctx, rollupName)
+		if err != nil {
+			t.Fatalf("monitoring state %s: %v", rollupName, err)
+		}
+		if state.Status != "ready" || state.CoverageEventID != 1 {
+			t.Fatalf("recovered monitoring state %s = %#v, want ready coverage=1", rollupName, state)
+		}
+	}
+}
+
+func TestUsagePricingRollupWorkerBusyBackoffNotResetByMigrationGatedTasks(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	sqlDB, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+	if _, err := sqlDB.Exec(`pragma busy_timeout = 25`); err != nil {
+		t.Fatalf("set busy timeout: %v", err)
+	}
+	db := store.New(sqlDB)
+	ctx := context.Background()
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		usagePricingRollupWorkerEvent("usage-pricing-worker-migration-gated", 1_800_000_000_000, 10),
+	}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	// Leave cache-accounting migration incomplete so pricing, projection, and stats
+	// return {Pending: true, Processed: 0}, nil without acquiring a write lock,
+	// interleaved with metadata and Codex legacy tasks that hit SQLITE_BUSY.
+	if _, err := sqlDB.ExecContext(ctx, `delete from usage_data_migrations where name = 'usage_cache_accounting_v2'`); err != nil {
+		t.Fatalf("clear cache accounting migration row: %v", err)
+	}
+
+	blockerDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	t.Cleanup(func() { _ = blockerDB.Close() })
+	lockConn, err := blockerDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("blocker conn: %v", err)
+	}
+	t.Cleanup(func() { _ = lockConn.Close() })
+	if _, err := lockConn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("acquire external write lock: %v", err)
+	}
+
+	worker := NewUsagePricingRollupWorker(db)
+	for attempt := 1; attempt <= maxConsecutiveBusyContinues; attempt++ {
+		if !worker.catchUp(ctx) {
+			t.Fatalf("migration-gated busy attempt %d unexpectedly backed off early (streak=%d)", attempt, worker.busyStreak)
+		}
+		if worker.busyStreak != attempt {
+			t.Fatalf("migration-gated busy attempt %d streak = %d, want %d", attempt, worker.busyStreak, attempt)
+		}
+	}
+	if worker.catchUp(ctx) {
+		t.Fatalf("migration-gated busy attempt %d should back off until next check interval (streak=%d)", maxConsecutiveBusyContinues+1, worker.busyStreak)
+	}
+	if worker.busyStreak != maxConsecutiveBusyContinues+1 {
+		t.Fatalf("migration-gated backed-off streak = %d, want %d", worker.busyStreak, maxConsecutiveBusyContinues+1)
+	}
+
+	if _, err := lockConn.ExecContext(ctx, `ROLLBACK`); err != nil {
+		t.Fatalf("release external write lock: %v", err)
+	}
+
+	// Once contention clears, runnable tasks process work and reset busyStreak.
+	for range 5 {
+		if !worker.catchUp(ctx) {
+			break
+		}
+	}
+	if worker.busyStreak != 0 {
+		t.Fatalf("busyStreak after recovery = %d, want 0", worker.busyStreak)
+	}
+	for _, rollupName := range []string{"metadata_v1", "codex_legacy_identity_v1"} {
+		state, err := db.UsageMonitoringState(ctx, rollupName)
+		if err != nil {
+			t.Fatalf("monitoring state %s: %v", rollupName, err)
+		}
+		if state.Status != "ready" || state.CoverageEventID != 1 {
+			t.Fatalf("recovered ungated state %s = %#v, want ready coverage=1", rollupName, state)
+		}
+	}
+
+	// A full pass over all runnable tasks with zero write work and no busy error
+	// still resets a stale busyStreak after the loop completes.
+	worker.busyStreak = 2
+	if worker.catchUp(ctx) {
+		t.Fatal("idle full pass unexpectedly reported pending work")
+	}
+	if worker.busyStreak != 0 {
+		t.Fatalf("busyStreak after full idle pass = %d, want 0", worker.busyStreak)
 	}
 }
 
