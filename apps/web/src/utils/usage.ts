@@ -1588,6 +1588,8 @@ export function formatCompactNumber(value: number): string {
   return abs >= 1 ? num.toFixed(0) : num.toFixed(2);
 }
 
+export const UNAVAILABLE_COST_DISPLAY = '—';
+
 export function formatUsd(value: number, fractionDigits = 2): string {
   const num = Number(value);
   const digits = Number.isInteger(fractionDigits) ? Math.max(0, Math.min(6, fractionDigits)) : 2;

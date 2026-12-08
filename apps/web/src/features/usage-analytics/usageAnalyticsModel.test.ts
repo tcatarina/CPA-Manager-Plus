@@ -16,6 +16,7 @@ import {
   buildDrilldownPreview,
   buildKeyAnomalies,
   buildModelKeyDistribution,
+  buildUsageSummaryDelta,
   buildMonitoringDetailUrl,
   buildProviderRows,
   buildUsageMatrix,
@@ -36,12 +37,16 @@ import {
   computeCacheHitRate,
   computeRowAverageCostPerCall,
   computeRowCacheHitRate,
+  formatCostMetricValue,
   getUsageCacheTokens,
   getUsagePresentationRangeScopeKey,
   getUsageRangeBounds,
   getSelectableApiKeyHash,
+  isComparisonPricingUnavailableCoverage,
+  isPricingUnavailableCoverage,
   maskApiKeyHash,
   resolveUsageGranularity,
+  UNAVAILABLE_COST_DISPLAY,
   USAGE_ANALYTICS_DEFAULT_FILTERS,
 } from './usageAnalyticsModel';
 
@@ -2884,5 +2889,184 @@ describe('usage anomaly drilldown', () => {
     ).toBe(
       `/monitoring?from_ms=${NOW_MS}&to_ms=${NOW_MS + HOUR_MS}&model=gpt-4o&api_key_hash=abcdef1234&provider=openai&auth_file=codex-auth.json&project_id=project-1&request_type=codex&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit`
     );
+  });
+
+  it('marks cost formatting and comparison cost deltas unavailable in degraded mode', () => {
+    expect(formatCostMetricValue(0, true)).toBe(UNAVAILABLE_COST_DISPLAY);
+    expect(formatCostMetricValue(12.5, false)).toBe('$12.50');
+    expect(
+      isPricingUnavailableCoverage({
+        scope: 'time_range',
+        mode: 'mixed',
+        raw_complete: true,
+        core_aggregate_used: true,
+        raw_deleted_event_count: 0,
+        min_deleted_timestamp_ms: 0,
+        max_deleted_timestamp_ms: 0,
+        fidelity_limitations: ['pricing_metrics_unavailable'],
+        pricing_unavailable: true,
+      })
+    ).toBe(true);
+    expect(
+      isComparisonPricingUnavailableCoverage({
+        scope: 'time_range',
+        mode: 'mixed',
+        raw_complete: true,
+        core_aggregate_used: true,
+        raw_deleted_event_count: 0,
+        min_deleted_timestamp_ms: 0,
+        max_deleted_timestamp_ms: 0,
+        fidelity_limitations: ['comparison_pricing_unavailable'],
+        comparison_pricing_unavailable: true,
+      })
+    ).toBe(true);
+
+    const delta = buildUsageSummaryDelta(
+      {
+        requestCount: 150,
+        failureCount: 5,
+        successRate: 145 / 150,
+        totalTokens: 3000,
+        inputTokens: 2000,
+        outputTokens: 1000,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        estimatedCost: 0,
+        averageLatencyMs: 200,
+        p95LatencyMs: 400,
+        p95TtftMs: null,
+        averageCostPerCall: 0,
+        rpm30m: 0,
+        tpm30m: 0,
+      },
+      {
+        from_ms: NOW_MS - HOUR_MS,
+        to_ms: NOW_MS,
+        total_calls: 100,
+        success_calls: 95,
+        failure_calls: 5,
+        success_rate: 0.95,
+        total_tokens: 2000,
+        total_cost: 10,
+      },
+      true
+    );
+    expect(delta.hasComparison).toBe(true);
+    expect(delta.requestCount).toBeCloseTo(0.5);
+    expect(delta.totalTokens).toBeCloseTo(0.5);
+    expect(delta.estimatedCost).toBe(0);
+  });
+
+  it('suppresses pure share-based spend anomalies while preserving failure anomalies when pricing is unavailable', () => {
+    const makeRow = (overrides: Partial<UsageRankRow>): UsageRankRow => ({
+      id: 'row',
+      label: 'row',
+      requestCount: 100,
+      successCount: 100,
+      failureCount: 0,
+      successRate: 1,
+      totalTokens: 1000,
+      inputTokens: 600,
+      outputTokens: 400,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      estimatedCost: 0,
+      averageLatencyMs: null,
+      share: 0,
+      ...overrides,
+    });
+    const rows: UsageRankRow[] = [
+      makeRow({
+        id: 'healthy-heavy-token-key',
+        label: 'sk-****1111',
+        share: 0.55,
+        totalTokens: 90000,
+        failureCount: 0,
+        successRate: 1,
+      }),
+      makeRow({
+        id: 'low-failure-heavy-token-key',
+        label: 'sk-****2222',
+        share: 0.35,
+        requestCount: 100,
+        successCount: 99,
+        failureCount: 1,
+        successRate: 0.99,
+        totalTokens: 60000,
+      }),
+      makeRow({
+        id: 'medium-failure-lower-tokens',
+        label: 'sk-****3333',
+        share: 0.05,
+        requestCount: 100,
+        successCount: 95,
+        failureCount: 5,
+        successRate: 0.95,
+        totalTokens: 5000,
+      }),
+      makeRow({
+        id: 'medium-failure-higher-tokens',
+        label: 'sk-****4444',
+        share: 0.03,
+        requestCount: 100,
+        successCount: 95,
+        failureCount: 5,
+        successRate: 0.95,
+        totalTokens: 15000,
+      }),
+      makeRow({
+        id: 'high-failure-key',
+        label: 'sk-****5555',
+        share: 0.02,
+        requestCount: 100,
+        successCount: 90,
+        failureCount: 10,
+        successRate: 0.9,
+        totalTokens: 2000,
+      }),
+    ];
+
+    const defaultAnomalies = buildKeyAnomalies(rows);
+    expect(defaultAnomalies.find((item) => item.id === 'healthy-heavy-token-key')).toMatchObject({
+      severity: 'high',
+      reasonKey: 'usage_analytics.anomaly_reason_cost_spike',
+    });
+
+    const degradedAnomalies = buildKeyAnomalies(rows, { pricingUnavailable: true });
+    expect(
+      degradedAnomalies.some(
+        (item) => item.reasonKey === 'usage_analytics.anomaly_reason_cost_spike'
+      )
+    ).toBe(false);
+    expect(degradedAnomalies.map((item) => item.id)).toEqual([
+      'high-failure-key',
+      'medium-failure-higher-tokens',
+      'medium-failure-lower-tokens',
+      'low-failure-heavy-token-key',
+    ]);
+    expect(degradedAnomalies).toMatchObject([
+      {
+        id: 'high-failure-key',
+        severity: 'high',
+        reasonKey: 'usage_analytics.anomaly_reason_error_rate',
+      },
+      {
+        id: 'medium-failure-higher-tokens',
+        severity: 'medium',
+        reasonKey: 'usage_analytics.anomaly_reason_error_rate',
+      },
+      {
+        id: 'medium-failure-lower-tokens',
+        severity: 'medium',
+        reasonKey: 'usage_analytics.anomaly_reason_error_rate',
+      },
+      {
+        id: 'low-failure-heavy-token-key',
+        severity: 'low',
+        reasonKey: 'usage_analytics.anomaly_reason_usage_skew',
+      },
+    ]);
   });
 });

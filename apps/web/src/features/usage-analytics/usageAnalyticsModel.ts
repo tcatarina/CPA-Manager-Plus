@@ -3,6 +3,7 @@ import type {
   MonitoringAnalyticsApiKeyStatRow,
   MonitoringAnalyticsApiKeyTimelinePoint,
   MonitoringAnalyticsChannelShareRow,
+  MonitoringAnalyticsCoverage,
   MonitoringAnalyticsCredentialStatRow,
   MonitoringAnalyticsCredentialTimelinePoint,
   MonitoringAnalyticsEventRow,
@@ -32,6 +33,7 @@ import {
   formatUsd,
   getCacheHitTotals,
   normalizeAnalyticsModel,
+  UNAVAILABLE_COST_DISPLAY,
 } from '@/utils/usage';
 
 const CODEX_ACCOUNT_ID_SNAPSHOT_PREFIX = 'codex-account-id:v1:';
@@ -2374,19 +2376,33 @@ export const buildModelKeyDistribution = (
   }));
 };
 
-export const buildKeyAnomalies = (rows: UsageRankRow[]): UsageKeyAnomalyRow[] =>
-  rows
-    .filter((row) => row.failureCount > 0 || row.share >= 0.2 || row.successRate < 0.96)
+export const buildKeyAnomalies = (
+  rows: UsageRankRow[],
+  options?: { pricingUnavailable?: boolean }
+): UsageKeyAnomalyRow[] => {
+  const pricingUnavailable = Boolean(options?.pricingUnavailable);
+  const severityScore = { high: 3, medium: 2, low: 1 };
+  return rows
+    .filter((row) =>
+      pricingUnavailable
+        ? row.failureCount > 0 || row.successRate < 0.96
+        : row.failureCount > 0 || row.share >= 0.2 || row.successRate < 0.96
+    )
     .map((row) => {
       const failureRate = safeShare(row.failureCount, row.requestCount);
-      const severity: UsageKeyAnomalyRow['severity'] =
-        failureRate >= 0.08 || row.share >= 0.32
+      const severity: UsageKeyAnomalyRow['severity'] = pricingUnavailable
+        ? failureRate >= 0.08
+          ? 'high'
+          : failureRate >= 0.03
+            ? 'medium'
+            : 'low'
+        : failureRate >= 0.08 || row.share >= 0.32
           ? 'high'
           : failureRate >= 0.03 || row.share >= 0.22
             ? 'medium'
             : 'low';
       const reasonKey =
-        row.share >= 0.3
+        !pricingUnavailable && row.share >= 0.3
           ? 'usage_analytics.anomaly_reason_cost_spike'
           : failureRate >= 0.03
             ? 'usage_analytics.anomaly_reason_error_rate'
@@ -2400,13 +2416,15 @@ export const buildKeyAnomalies = (rows: UsageRankRow[]): UsageKeyAnomalyRow[] =>
         row,
       };
     })
-    .sort((left, right) => {
-      const severityScore = { high: 3, medium: 2, low: 1 };
-      return (
+    .sort(
+      (left, right) =>
         severityScore[right.severity] - severityScore[left.severity] ||
-        right.row.estimatedCost - left.row.estimatedCost
-      );
-    });
+        (pricingUnavailable
+          ? right.row.failureCount - left.row.failureCount ||
+            right.row.totalTokens - left.row.totalTokens
+          : right.row.estimatedCost - left.row.estimatedCost)
+    );
+};
 
 export const buildCredentialQuotaRows = (
   rows: UsageRankRow[],
@@ -2811,9 +2829,23 @@ const percentChange = (current: number, previous: number) => {
   return (current - previous) / previous;
 };
 
+export { UNAVAILABLE_COST_DISPLAY };
+
+export const isPricingUnavailableCoverage = (
+  coverage?: MonitoringAnalyticsCoverage | null
+): boolean => Boolean(coverage?.pricing_unavailable);
+
+export const isComparisonPricingUnavailableCoverage = (
+  coverage?: MonitoringAnalyticsCoverage | null
+): boolean => Boolean(coverage?.comparison_pricing_unavailable);
+
+export const formatCostMetricValue = (value: number, pricingUnavailable = false): string =>
+  pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatMetricValue('estimatedCost', value);
+
 export const buildUsageSummaryDelta = (
   summary: UsageSummaryMetrics,
-  comparison?: MonitoringAnalyticsSummaryComparison | null
+  comparison?: MonitoringAnalyticsSummaryComparison | null,
+  pricingUnavailable = false
 ): UsageSummaryDelta => {
   if (!comparison) {
     return { hasComparison: false, requestCount: 0, totalTokens: 0, estimatedCost: 0 };
@@ -2822,7 +2854,9 @@ export const buildUsageSummaryDelta = (
     hasComparison: true,
     requestCount: percentChange(summary.requestCount, toNumber(comparison.total_calls)),
     totalTokens: percentChange(summary.totalTokens, toNumber(comparison.total_tokens)),
-    estimatedCost: percentChange(summary.estimatedCost, toNumber(comparison.total_cost)),
+    estimatedCost: pricingUnavailable
+      ? 0
+      : percentChange(summary.estimatedCost, toNumber(comparison.total_cost)),
   };
 };
 

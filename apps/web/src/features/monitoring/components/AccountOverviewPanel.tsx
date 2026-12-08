@@ -75,6 +75,7 @@ type AccountOverviewPanelProps = {
   accountPageSizeOptions: readonly number[];
   accountOverviewScopeText: string;
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   overallLoading: boolean;
   locale: string;
   emptyState: ReactNode;
@@ -261,6 +262,7 @@ export function AccountOverviewPanel({
   accountPageSizeOptions,
   accountOverviewScopeText,
   hasPrices,
+  pricingUnavailable = false,
   overallLoading,
   locale,
   emptyState,
@@ -307,7 +309,10 @@ export function AccountOverviewPanel({
             <thead>
               <tr>
                 {columns.map((column) => {
-                  const sortKey = column.sortKey;
+                  const sortKey =
+                    pricingUnavailable && column.sortKey === 'totalCost'
+                      ? undefined
+                      : column.sortKey;
 
                   if (!sortKey) {
                     return (
@@ -361,7 +366,13 @@ export function AccountOverviewPanel({
                 const isFocused = focusedAccountId === row.id;
                 const authState = accountAuthStateByRowId.get(row.id) ?? EMPTY_ACCOUNT_AUTH_STATE;
                 const statusTone = getAccountStatusTone(authState);
-                const summaryMetrics = buildAccountSummaryMetrics(row, hasPrices, locale, t);
+                const summaryMetrics = buildAccountSummaryMetrics(
+                  row,
+                  hasPrices,
+                  locale,
+                  t,
+                  pricingUnavailable
+                );
                 const metricByKey = new Map(summaryMetrics.map((metric) => [metric.key, metric]));
                 const rowClassName = [
                   styles.accountSummaryRow,
@@ -406,7 +417,9 @@ export function AccountOverviewPanel({
                         {formatPercent(row.successRate)}
                       </td>
                       <td>{metricByKey.get('total-tokens')?.value ?? '--'}</td>
-                      <td>{metricByKey.get('estimated-cost')?.value ?? '--'}</td>
+                      <td title={metricByKey.get('estimated-cost')?.valueTitle}>
+                        {metricByKey.get('estimated-cost')?.value ?? '--'}
+                      </td>
                       <td>{metricByKey.get('latest-request-time')?.value ?? '--'}</td>
                       <td>
                         <div className={styles.accountActionGroup}>
@@ -437,6 +450,7 @@ export function AccountOverviewPanel({
                           <AccountExpandedDetails
                             row={row}
                             hasPrices={hasPrices}
+                            pricingUnavailable={pricingUnavailable}
                             locale={locale}
                             t={t}
                             summaryMetrics={summaryMetrics}
@@ -469,6 +483,7 @@ export function AccountOverviewPanel({
                 row={row}
                 authState={authState}
                 hasPrices={hasPrices}
+                pricingUnavailable={pricingUnavailable}
                 locale={locale}
                 t={t}
                 accountDisplayMode={accountDisplayMode}

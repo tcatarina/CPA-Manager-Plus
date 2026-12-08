@@ -37,6 +37,8 @@ import type {
 } from '@/features/monitoring/hooks/useMonitoringData';
 import {
   buildAccountOptions,
+  buildAccountOverviewColumns,
+  buildPrimarySummaryCards,
   buildAccountQuotaEntryFromProviderState,
   buildCachedAccountQuotaEntry,
   buildApiKeyOptionsFromRows,
@@ -2294,5 +2296,55 @@ describe('monitoringCenterPageModel account quota', () => {
       windows: [],
       emptyMessage: 'No Devin quota data',
     });
+  });
+});
+
+describe('monitoringCenterPageModel pricing unavailability', () => {
+  it('replaces estimated cost with unavailable display and hides cost sorting when pricing is unavailable', () => {
+    const cards = buildPrimarySummaryCards({
+      summary: {
+        totalCalls: 10,
+        successCalls: 10,
+        failureCalls: 0,
+        successRate: 1,
+        inputTokens: 100,
+        outputTokens: 50,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        totalTokens: 150,
+        totalCost: 0,
+        averageLatencyMs: 120,
+        rpm30m: 0,
+        tpm30m: 0,
+        avgDailyRequests: 0,
+        avgDailyTokens: 0,
+        approxTasks: 0,
+        approxTaskFailures: 0,
+        approxTaskSuccessRate: 0,
+        zeroTokenCalls: 0,
+        zeroTokenModels: [],
+      },
+      accountCount: 1,
+      failedGroupCount: 0,
+      hasPrices: true,
+      pricingUnavailable: true,
+      locale: 'en',
+      t,
+    });
+
+    const costCard = cards.find((card) => card.icon === 'cost');
+    expect(costCard).toMatchObject({
+      value: '—',
+      valueTitle: 'usage_analytics.pricing_unavailable_short',
+      meta: 'usage_analytics.pricing_unavailable_short',
+      tone: 'warn',
+    });
+    expect(costCard?.meta).not.toBe('monitoring.estimated_cost_missing');
+
+    const columns = buildAccountOverviewColumns(t, true);
+    const costColumn = columns.find((col) => col.key === 'estimated-cost');
+    expect(costColumn?.sortKey).toBeUndefined();
   });
 });
