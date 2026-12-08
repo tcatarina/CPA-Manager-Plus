@@ -1731,4 +1731,346 @@ describe('UsageAnalyticsPage', () => {
     );
     expect(unknownParsed.selectedProvider).toBe('unknown');
   });
+
+  it('renders degraded pricing banner, keeps traffic/model/provider panels visible, and hides $0.00 cost', () => {
+    const baseState = createUsageState();
+    mocks.usageState = createUsageState({
+      pricingUnavailable: true,
+      summary: {
+        ...baseState.summary,
+        estimatedCost: 0,
+        averageCostPerCall: 0,
+      },
+      modelRows: baseState.modelRows.map((row) => ({ ...row, estimatedCost: 0 })),
+      providerRows: baseState.providerRows.map((row) => ({
+        ...row,
+        estimatedCost: 0,
+        costShare: 0,
+        models: row.models.map((model) => ({ ...model, estimatedCost: 0 })),
+      })),
+      coverage: {
+        scope: 'time_range',
+        mode: 'mixed',
+        raw_complete: true,
+        core_aggregate_used: true,
+        raw_event_count: 10,
+        raw_deleted_event_count: 0,
+        min_deleted_timestamp_ms: 0,
+        max_deleted_timestamp_ms: 0,
+        fidelity_limitations: ['pricing_metrics_unavailable'],
+        pricing_unavailable: true,
+        pricing_degraded_reason: 'model_identity_mismatch',
+        pricing_degraded_detail: 'core_models=[gpt-5.6-sol-tw] pricing_models=[gpt-5.6-sol]',
+        pricing_affected_from_ms: 1_780_000_000_000,
+        pricing_affected_to_ms: 1_780_003_600_000,
+        pricing_affected_models: ['gpt-5.6-sol', 'gpt-5.6-sol-tw'],
+      },
+    });
+
+    const renderer = renderPage();
+    const text = getText(renderer.root);
+
+    expect(text).toContain('monitoring.pricing_degraded_title');
+    expect(text).toContain('monitoring.pricing_degraded_body');
+    expect(text).toContain('monitoring.pricing_degraded_diagnostic');
+    expect(text).toContain('gpt-4o');
+    expect(text).toContain('openai');
+    expect(text).toContain('usage_analytics.pricing_unavailable_short');
+    expect(text).toContain('—');
+    expect(text).not.toContain('$0.00');
+    expect(
+      mocks.translationCalls.some(
+        ([key, options]) =>
+          key === 'monitoring.pricing_degraded_diagnostic' &&
+          typeof options?.summary === 'string' &&
+          options.summary.includes('gpt-5.6-sol, gpt-5.6-sol-tw')
+      )
+    ).toBe(true);
+  });
+
+  it('renders healthy primary metrics and comparison-degraded banner when only comparison pricing fails', () => {
+    mocks.usageState = createUsageState({
+      comparisonPricingUnavailable: true,
+      summaryDelta: {
+        hasComparison: false,
+        requestCount: 0,
+        totalTokens: 0,
+        estimatedCost: 0,
+      },
+      coverage: {
+        scope: 'time_range',
+        mode: 'mixed',
+        raw_complete: true,
+        core_aggregate_used: true,
+        raw_event_count: 10,
+        raw_deleted_event_count: 0,
+        min_deleted_timestamp_ms: 0,
+        max_deleted_timestamp_ms: 0,
+        comparison_raw_event_count: 10,
+        comparison_raw_deleted_event_count: 0,
+        fidelity_limitations: ['comparison_pricing_unavailable'],
+        comparison_pricing_unavailable: true,
+        comparison_degraded_reason: 'model_identity_mismatch',
+        comparison_degraded_detail: 'core_models=[gpt-5.6-sol-tw] pricing_models=[gpt-5.6-sol]',
+      },
+    });
+
+    const renderer = renderPage();
+    const text = getText(renderer.root);
+
+    expect(text).toContain('monitoring.comparison_degraded_title');
+    expect(text).toContain('monitoring.comparison_degraded_body');
+    expect(text).toContain('$1.25');
+    expect(text).not.toContain('monitoring.pricing_degraded_title');
+  });
+
+  it('disables estimatedCost trend chip and shows pricing_unavailable_short when selected alone', () => {
+    mocks.usageState = createUsageState({
+      activeTab: 'trends',
+      pricingUnavailable: true,
+    });
+
+    const renderer = renderPage();
+    const costChip = findHostButtonByText(renderer, 'usage_analytics.metric_estimated_cost');
+    expect(costChip.props.disabled).toBe(true);
+    expect(String(costChip.props.className ?? '')).not.toContain('metricChipActive');
+
+    const callsChip = findHostButtonByText(renderer, 'usage_analytics.metric_request_count');
+    const tokensChip = findHostButtonByText(renderer, 'usage_analytics.metric_total_tokens');
+    clickHostButton(callsChip);
+    clickHostButton(tokensChip);
+
+    const text = getText(renderer.root);
+    expect(text).toContain('usage_analytics.pricing_unavailable_short');
+    expect(text).not.toContain('usage_analytics.empty_title');
+  });
+
+  it('hides zero-cost peak windows in HeatmapHighlightsPanel when pricing is unavailable', () => {
+    const zeroCostPoint = {
+      weekday: 1,
+      hour: 9,
+      requestCount: 12,
+      successCount: 11,
+      failureCount: 1,
+      totalTokens: 1200,
+      estimatedCost: 0,
+      failureRate: 1 / 12,
+    };
+    mocks.usageState = createUsageState({
+      activeTab: 'heatmap',
+      pricingUnavailable: true,
+      selectedHeatmapCell: null,
+      heatmap: [zeroCostPoint],
+      heatmapHighlights: {
+        requestPeaks: [],
+        costPeaks: [
+          {
+            id: 'estimatedCost-1-9',
+            metric: 'estimatedCost',
+            value: 0,
+            point: zeroCostPoint,
+          },
+          {
+            id: 'estimatedCost-2-10',
+            metric: 'estimatedCost',
+            value: 0,
+            point: { ...zeroCostPoint, weekday: 2, hour: 10 },
+          },
+        ],
+        failureRisks: [],
+      },
+    });
+
+    const renderer = renderPage();
+    const text = getText(renderer.root);
+    const costSegmentButton = findHostButtonByText(
+      renderer,
+      'usage_analytics.heatmap_metric_estimatedCost'
+    );
+    expect(costSegmentButton.props.disabled).toBe(true);
+    expect(text).toContain('usage_analytics.heatmap_peak_cost');
+    expect(text).toContain('usage_analytics.pricing_unavailable_short');
+    expect(text).not.toContain('#1');
+    expect(text).not.toContain('$0.00');
+  });
+
+  it('hides bogus heatmap deltas and rank badges in HeatmapDetailPanel when pricing is unavailable', () => {
+    const zeroCostPoint = {
+      weekday: 1,
+      hour: 9,
+      requestCount: 12,
+      successCount: 11,
+      failureCount: 1,
+      totalTokens: 1200,
+      estimatedCost: 0,
+      failureRate: 1 / 12,
+    };
+    mocks.usageState = createUsageState({
+      activeTab: 'heatmap',
+      pricingUnavailable: true,
+      heatmapMetric: 'estimatedCost',
+      heatmap: [zeroCostPoint],
+      selectedHeatmapCell: { weekday: 1, hour: 9 },
+      heatmapDetail: {
+        point: zeroCostPoint,
+        metricValue: 0,
+        overallBaseline: 0,
+        weekdayBaseline: 0,
+        hourBaseline: 0,
+        overallDelta: 0,
+        weekdayDelta: 0,
+        hourDelta: 0,
+        rank: 1,
+        totalCells: 168,
+      },
+    });
+
+    const renderer = renderPage();
+    const text = getText(renderer.root);
+    const costSegmentButton = findHostButtonByText(
+      renderer,
+      'usage_analytics.heatmap_metric_estimatedCost'
+    );
+    expect(costSegmentButton.props.disabled).toBe(true);
+    expect(text).toContain('usage_analytics.pricing_unavailable_short');
+    expect(text).toContain('—');
+    expect(text).not.toContain('usage_analytics.heatmap_compare_even');
+    expect(text).not.toContain('0.0%');
+    expect(text).not.toContain('1/168');
+    expect(text).not.toContain('$0.00');
+  });
+
+  it('sorts provider overview rows by requestCount instead of estimatedCost when pricing is unavailable', () => {
+    const baseState = createUsageState();
+    mocks.usageState = createUsageState({
+      activeTab: 'overview',
+      pricingUnavailable: true,
+      providerRows: [
+        {
+          ...baseState.providerRows[0],
+          id: 'low-traffic-stale-cost',
+          label: 'low-traffic-provider',
+          requestCount: 5,
+          estimatedCost: 99,
+        },
+        {
+          ...baseState.providerRows[0],
+          id: 'high-traffic-zero-cost',
+          label: 'high-traffic-provider',
+          requestCount: 50,
+          estimatedCost: 0,
+        },
+      ],
+    });
+
+    const renderer = renderPage();
+    const text = getText(renderer.root);
+    expect(text.indexOf('high-traffic-provider')).toBeLessThan(
+      text.indexOf('low-traffic-provider')
+    );
+  });
+
+  it('disables estimatedCost in all trendMetricOptions segmented controls when pricing is unavailable', () => {
+    for (const activeTab of ['trends', 'models', 'apiKeys', 'credentials'] as const) {
+      const setTrendMetric = vi.fn();
+      mocks.usageState = createUsageState({
+        activeTab,
+        pricingUnavailable: true,
+        trendMetric: 'estimatedCost',
+        setTrendMetric,
+      });
+
+      const renderer = renderPage();
+      const costButton = findHostButtonByText(
+        renderer,
+        'usage_analytics.trend_metric_estimatedCost'
+      );
+      expect(costButton.props.disabled).toBe(true);
+      expect(costButton.props.title).toBe('usage_analytics.pricing_unavailable_short');
+      expect(costButton.props['aria-pressed']).toBe(false);
+      expect(String(costButton.props.className ?? '')).not.toContain('segmentButtonActive');
+
+      clickHostButton(costButton);
+      expect(setTrendMetric).not.toHaveBeenCalled();
+
+      const requestsButton = findHostButtonByText(
+        renderer,
+        'usage_analytics.trend_metric_requestCount'
+      );
+      expect(requestsButton.props.disabled).toBe(false);
+      clickHostButton(requestsButton);
+      expect(setTrendMetric).toHaveBeenCalledWith('requestCount');
+    }
+  });
+
+  it('masks selected-date heatmap detail costs and shows scoped warning when only selected date degrades', () => {
+    mocks.usageState = createUsageState({
+      activeTab: 'heatmap',
+      pricingUnavailable: false,
+      heatmapMetric: 'estimatedCost',
+      selectedHeatmapDateKey: '2026-04-12',
+      selectedHeatmapCell: { weekday: 1, hour: 9 },
+      heatmapDateCoverage: {
+        scope: 'time_range',
+        mode: 'mixed',
+        raw_complete: false,
+        core_aggregate_used: true,
+        raw_event_count: 10,
+        raw_deleted_event_count: 2,
+        min_deleted_timestamp_ms: 1,
+        max_deleted_timestamp_ms: 2,
+        fidelity_limitations: ['pricing_metrics_unavailable'],
+        pricing_unavailable: true,
+        pricing_degraded_reason: 'pricing_rollup_incomplete',
+      },
+      heatmapDetailPricingUnavailable: true,
+      heatmapDetail: {
+        point: {
+          weekday: 1,
+          hour: 9,
+          requestCount: 10,
+          totalTokens: 1000,
+          estimatedCost: 0,
+          failureCount: 0,
+          failureRate: 0,
+          modelContributors: [
+            {
+              id: 'gpt-5',
+              label: 'gpt-5',
+              requestCount: 10,
+              totalTokens: 1000,
+              estimatedCost: 0,
+              failureCount: 0,
+              failureRate: 0,
+              share: 1,
+            },
+          ],
+          apiKeyContributors: [],
+          providerContributors: [],
+        },
+        metricValue: 0,
+        rank: 1,
+        totalCells: 24,
+        overallBaseline: 0,
+        overallDelta: 0,
+        weekdayBaseline: 0,
+        weekdayDelta: 0,
+        hourBaseline: 0,
+        hourDelta: 0,
+      },
+    });
+
+    const renderer = renderPage();
+    const fullText = getText(renderer.root);
+    const detailStart = fullText.indexOf('usage_analytics.heatmap_detail_title');
+    expect(detailStart).toBeGreaterThan(-1);
+    const detailText = fullText.slice(detailStart);
+    expect(detailText).toContain('monitoring.pricing_degraded_title');
+    expect(detailText).not.toContain('monitoring.coverage_warning_title');
+    expect(detailText).toContain('gpt-5');
+    expect(detailText).toContain('—');
+    expect(detailText).not.toContain('$0.00');
+    expect(detailText).not.toContain('1/24');
+    expect(detailText).not.toContain('usage_analytics.heatmap_compare_even');
+  });
 });

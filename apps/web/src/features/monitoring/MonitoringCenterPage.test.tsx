@@ -2,6 +2,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { TFunction } from 'i18next';
 import { AccountExpandedDetails, AccountOverviewCard } from './MonitoringCenterPage';
+import { AccountOverviewPanel } from './components/AccountOverviewPanel';
+import { ApiKeySummaryPanel } from './components/ApiKeySummaryPanel';
+import { RealtimeEventsPanel } from './components/RealtimeEventsPanel';
 import monitoringCenterPageSource from './MonitoringCenterPage.tsx?raw';
 import accountOverviewPanelSource from './components/AccountOverviewPanel.tsx?raw';
 import { MonitoringSummarySection } from '@/features/monitoring/components/MonitoringSummarySection';
@@ -61,6 +64,7 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.estimated_cost': 'Estimated Cost',
     'monitoring.estimated_cost_hint': 'Configured model prices',
     'monitoring.estimated_cost_missing': 'No configured model prices',
+    'usage_analytics.pricing_unavailable_short': 'Cost metrics unavailable',
     'monitoring.accounts_suffix': 'accounts',
     'monitoring.groups_suffix': 'groups',
     'monitoring.reasoning_tokens': 'Reasoning',
@@ -345,6 +349,77 @@ describe('MonitoringCenterPage summary cards', () => {
     const cachedCard = secondaryCards.find((card) => card.label === 'Cached Tokens');
 
     expect(cachedCard?.meta).toBe('Hit rate 99.0%');
+  });
+
+  it('shows unavailable cost marker and pricing unavailable subtitle when pricingUnavailable is true', () => {
+    const primaryCards = buildPrimarySummaryCards({
+      summary: {
+        totalCalls: 12,
+        successCalls: 12,
+        failureCalls: 0,
+        successRate: 1,
+        inputTokens: 1_000,
+        outputTokens: 500,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        totalTokens: 1_500,
+        totalCost: 0,
+        averageLatencyMs: 250,
+        rpm30m: 0,
+        tpm30m: 0,
+        avgDailyRequests: 0,
+        avgDailyTokens: 0,
+        approxTasks: 0,
+        approxTaskFailures: 0,
+        approxTaskSuccessRate: 0,
+        zeroTokenCalls: 0,
+        zeroTokenModels: [],
+      },
+      accountCount: 1,
+      failedGroupCount: 0,
+      hasPrices: true,
+      pricingUnavailable: true,
+      locale: 'en',
+      t,
+    });
+    const secondaryCards = buildSecondarySummaryCards(
+      {
+        totalCalls: 12,
+        successCalls: 12,
+        failureCalls: 0,
+        successRate: 1,
+        inputTokens: 1_000,
+        outputTokens: 500,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        totalTokens: 1_500,
+        totalCost: 0,
+        averageLatencyMs: 250,
+        rpm30m: 0,
+        tpm30m: 0,
+        avgDailyRequests: 0,
+        avgDailyTokens: 0,
+        approxTasks: 0,
+        approxTaskFailures: 0,
+        approxTaskSuccessRate: 0,
+        zeroTokenCalls: 0,
+        zeroTokenModels: [],
+      },
+      'en',
+      t
+    );
+    const html = renderToStaticMarkup(
+      <MonitoringSummarySection primaryCards={primaryCards} secondaryCards={secondaryCards} />
+    );
+
+    expect(html).toContain('>—<');
+    expect(html).toContain('Cost metrics unavailable');
+    expect(html).not.toContain('$0.00');
+    expect(html).not.toContain('No configured model prices');
   });
 });
 
@@ -899,5 +974,241 @@ describe('MonitoringCenterPage account card', () => {
 
     expect(html).toContain('Failed to load quota: upstream timeout');
     expect(html).toContain('Retry');
+  });
+
+  it('hides $0.00 across account, API key, and realtime panels when pricingUnavailable is true', () => {
+    const accountRow = {
+      id: 'account@example.com',
+      account: 'account@example.com',
+      displayAccount: 'account@example.com',
+      accountMasked: 'acc***@example.com',
+      authLabels: ['alpha'],
+      authIndices: ['1'],
+      channels: ['default'],
+      totalCalls: 5,
+      successCalls: 5,
+      failureCalls: 0,
+      successRate: 1,
+      inputTokens: 100,
+      outputTokens: 50,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 150,
+      totalCost: 0,
+      averageLatencyMs: 120,
+      lastSeenAt: Date.UTC(2026, 4, 10, 12, 0, 0),
+      recentPattern: [true],
+      models: [
+        {
+          model: 'gpt-5',
+          totalCalls: 5,
+          successCalls: 5,
+          failureCalls: 0,
+          successRate: 1,
+          inputTokens: 100,
+          outputTokens: 50,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 150,
+          totalCost: 0,
+          lastSeenAt: Date.UTC(2026, 4, 10, 12, 0, 0),
+        },
+      ],
+    };
+    const emptyStatus = buildEmptyMonitoringStatusData({ startMs: 0, endMs: 1_000 });
+    const accountHtml = renderToStaticMarkup(
+      <AccountOverviewPanel
+        mode="table"
+        accountDisplayMode="full"
+        searchInput=""
+        rows={[accountRow]}
+        columns={[
+          { key: 'account', label: 'Account' },
+          { key: 'estimated-cost', label: 'Estimated Cost', sortKey: 'totalCost' },
+        ]}
+        pagination={{
+          currentPage: 1,
+          totalPages: 1,
+          pageItems: [accountRow],
+          startItem: 1,
+          endItem: 1,
+        }}
+        accountSort={{ key: 'lastSeenAt', direction: 'desc' }}
+        accountSortOptions={[]}
+        expandedAccounts={{ 'account@example.com': true }}
+        focusedAccountId={null}
+        accountAuthStateByRowId={new Map()}
+        accountQuotaStatesByRowId={{}}
+        accountStatusDataByRowId={new Map([[accountRow.id, emptyStatus]])}
+        emptyAccountStatusData={emptyStatus}
+        accountPageSize={12}
+        accountPageSizeOptions={[12]}
+        accountOverviewScopeText="Scope: current filters"
+        hasPrices
+        pricingUnavailable
+        overallLoading={false}
+        locale="en"
+        emptyState="Empty"
+        t={t}
+        onSearchChange={() => {}}
+        onRefreshAll={() => {}}
+        onAccountSortKeyChange={() => {}}
+        onModeChange={() => {}}
+        onAccountDisplayModeChange={() => {}}
+        onAccountSort={() => {}}
+        onToggleExpanded={() => {}}
+        onFocusAccount={() => {}}
+        onLoadAccountQuota={() => {}}
+        onPageChange={() => {}}
+        onPageSizeChange={() => {}}
+      />
+    );
+    expect(accountHtml).toContain('title="Cost metrics unavailable">—<');
+    expect(accountHtml).not.toContain('$0.00');
+    expect(accountHtml).not.toContain('aria-sort=');
+
+    const apiKeyRow = {
+      id: 'hash-1',
+      apiKeyHash: 'hash-1',
+      apiKeyLabel: 'Team A',
+      apiKeyMasked: 'sk-...1',
+      isUnknown: false,
+      authLabels: ['alpha'],
+      sourceLabels: ['alpha'],
+      channels: ['default'],
+      totalCalls: 5,
+      successCalls: 5,
+      failureCalls: 0,
+      successRate: 1,
+      inputTokens: 100,
+      outputTokens: 50,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 150,
+      totalCost: 0,
+      averageLatencyMs: 120,
+      lastSeenAt: Date.UTC(2026, 4, 10, 12, 0, 0),
+      models: accountRow.models,
+    };
+    const apiKeyHtml = renderToStaticMarkup(
+      <ApiKeySummaryPanel
+        rows={[apiKeyRow]}
+        columns={[
+          { key: 'api-key', label: 'API Key' },
+          { key: 'estimated-cost', label: 'Estimated Cost' },
+        ]}
+        pagination={{
+          currentPage: 1,
+          totalPages: 1,
+          pageItems: [apiKeyRow],
+          startItem: 1,
+          endItem: 1,
+        }}
+        expandedApiKeys={{ 'hash-1': true }}
+        hasPrices
+        pricingUnavailable
+        locale="en"
+        pageSize={10}
+        pageSizeOptions={[10]}
+        emptyState="Empty"
+        t={t}
+        onToggleApiKey={() => {}}
+        onPageChange={() => {}}
+        onPageSizeChange={() => {}}
+      />
+    );
+    expect(apiKeyHtml).toContain('title="Cost metrics unavailable">—<');
+    expect(apiKeyHtml).not.toContain('$0.00');
+
+    const realtimeRow = {
+      id: 'evt-1',
+      timestamp: '2026-05-10T12:00:00Z',
+      timestampMs: Date.UTC(2026, 4, 10, 12, 0, 0),
+      dayKey: '2026-05-10',
+      hourLabel: '12:00',
+      model: 'gpt-5',
+      requestedModel: 'gpt-5',
+      resolvedModel: 'gpt-5',
+      endpoint: 'POST /v1/chat/completions',
+      endpointMethod: 'POST',
+      endpointPath: '/v1/chat/completions',
+      sourceKey: 'source:alpha',
+      source: 'alpha',
+      sourceMasked: 'alpha',
+      account: 'account@example.com',
+      accountMasked: 'acc***@example.com',
+      authIndex: '1',
+      authIndexMasked: '1',
+      authLabel: 'alpha',
+      projectId: '',
+      apiKeyHash: 'hash-1',
+      apiKeyLabel: 'Team A',
+      apiKeyMasked: 'sk-...1',
+      provider: 'openai',
+      planType: '-',
+      channel: 'default',
+      channelHost: 'api.openai.com',
+      channelDisabled: false,
+      failed: false,
+      statsIncluded: true,
+      latencyMs: 120,
+      ttftMs: 50,
+      tokensPerSecond: 10,
+      inputTokens: 100,
+      outputTokens: 50,
+      reasoningTokens: 0,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 150,
+      totalCost: 0.123,
+      taskKey: 'task-1',
+      searchText: '',
+      headerTraceId: '',
+      serviceTier: '',
+      executorType: 'openai',
+      requestCount: 1,
+      successRate: 1,
+      streamKey: 'stream-1',
+      recentPattern: [true],
+    };
+    const realtimeHtml = renderToStaticMarkup(
+      <RealtimeEventsPanel
+        embedded
+        rows={[realtimeRow]}
+        pagination={{
+          currentPage: 1,
+          totalPages: 1,
+          pageItems: [realtimeRow],
+          startItem: 1,
+          endItem: 1,
+        }}
+        pageSize={10}
+        scopedFailureCount={0}
+        failedOnlyActive={false}
+        overallLoading={false}
+        hasPrices
+        pricingUnavailable
+        accountDisplayMode="full"
+        locale="en"
+        eventsHasMore={false}
+        eventsLoadingMore={false}
+        eventsRetentionLimited={false}
+        eventsTotalCount={1}
+        eventsLoadedCount={1}
+        emptyState="Empty"
+        t={t}
+        onToggleFailedOnly={() => {}}
+        onAccountDisplayModeChange={() => {}}
+        onPageChange={() => {}}
+        onPageSizeChange={() => {}}
+        onLoadMoreEvents={() => {}}
+      />
+    );
+    expect(realtimeHtml).toContain('title="Cost metrics unavailable">—<');
+    expect(realtimeHtml).not.toContain('$0.123');
   });
 });
