@@ -1269,8 +1269,20 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	}
 
 	var taskBuckets []store.TaskBucket
-	if req.Include.TaskBuckets || (req.Include.Summary && !compactSummary) {
+	var taskSummary store.TaskBucketSummary
+	if req.Include.TaskBuckets {
 		taskBuckets, err = s.store.TaskBucketsWithFilter(ctx, filter)
+		if err != nil {
+			return Response{}, err
+		}
+		taskSummary.ApproxTasks = int64(len(taskBuckets))
+		for _, bucket := range taskBuckets {
+			if bucket.Failure > 0 {
+				taskSummary.ApproxTaskFailures++
+			}
+		}
+	} else if req.Include.Summary && !compactSummary {
+		taskSummary, err = s.store.SummarizeTaskBucketsWithFilter(ctx, filter)
 		if err != nil {
 			return Response{}, err
 		}
@@ -1317,11 +1329,10 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 				return Response{}, err
 			}
 		}
-		summaryTaskBuckets := taskBuckets
 		if compactSummary {
-			summaryTaskBuckets = nil
+			taskSummary = store.TaskBucketSummary{}
 		}
-		response.Summary = buildSummary(agg, latencySummary, rollingAgg, activeDays, modelStats, summaryTaskBuckets, prices, zeroTokenModels)
+		response.Summary = buildSummary(agg, latencySummary, rollingAgg, activeDays, modelStats, taskSummary, prices, zeroTokenModels)
 		if compactSummary {
 			clearFullSummaryMetrics(response.Summary)
 		}
@@ -2885,18 +2896,13 @@ func resolveAnalyticsLocation(timeZone string) (*time.Location, error) {
 	return location, nil
 }
 
-func buildSummary(agg store.Aggregate, latencySummary store.LatencySummary, rolling store.Aggregate, activeDays int64, modelStats []store.ModelStat, taskBuckets []store.TaskBucket, prices map[string]store.ModelPrice, zeroTokenModels []string) *Summary {
+func buildSummary(agg store.Aggregate, latencySummary store.LatencySummary, rolling store.Aggregate, activeDays int64, modelStats []store.ModelStat, taskSummary store.TaskBucketSummary, prices map[string]store.ModelPrice, zeroTokenModels []string) *Summary {
 	dayCount := activeDays
 	if dayCount <= 0 {
 		dayCount = 1
 	}
-	taskFailures := int64(0)
-	for _, bucket := range taskBuckets {
-		if bucket.Failure > 0 {
-			taskFailures++
-		}
-	}
-	approxTasks := int64(len(taskBuckets))
+	approxTasks := taskSummary.ApproxTasks
+	taskFailures := taskSummary.ApproxTaskFailures
 	totalCost := sumCost(modelStats, prices)
 	return &Summary{
 		TotalCalls:            agg.TotalCalls,
