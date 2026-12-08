@@ -1837,6 +1837,7 @@ func TestRepositoryDeleteAllowsCommittedCoverageInStableRuntimeStates(t *testing
 					Status:            status,
 					CoverageEventID:   10,
 				},
+				cacheAccountingMigrationCoverageState{},
 			)
 			if err != nil {
 				t.Fatalf("covered hourly state %q rejected: %v", status, err)
@@ -2522,4 +2523,618 @@ func TestRepositoryPreflightCanonicalAndNoncanonicalEventHashes(t *testing.T) {
 			t.Fatalf("run event count = %d, want 1", run.EventCount)
 		}
 	})
+}
+
+func TestRepositoryPartialArchiveVerifyAndDeleteAcceptsCompletedCacheAccountingRevision(t *testing.T) {
+	const rebuildHex = "0123456789abcdef0123456789abcdef"
+
+	for _, tc := range []struct {
+		name         string
+		baseRevision string
+	}{
+		{
+			name:         "base revision plus completed cache accounting migration",
+			baseRevision: usageaggregate.StructureRevision,
+		},
+		{
+			name:         "rebuild revision plus completed cache accounting migration",
+			baseRevision: usageaggregate.StructureRevision + ":rebuild-" + rebuildHex,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openArchiveTestDB(t)
+			ctx := context.Background()
+
+			// Seed 3 events: cutoff at 2_500 archives events 1..2 while leaving event 3 hot,
+			// so hourly aggregate coverage_event_id (3) > run.TargetEventID (2).
+			events := archiveTestEvents()
+			events[0].Provider = "anthropic"
+			events[0].ExecutorType = "ClaudeExecutor"
+			events[0].Model = "claude-sonnet-4"
+			events[0].InputTokens = 100
+			events[0].CacheReadTokens = 30
+			events[0].CachedTokens = 30
+			events[0].TotalTokens = 135
+			events[0].RawJSON = `{"tokens":{"input_tokens":100,"output_tokens":5,"cache_read_tokens":30,"total_tokens":135}}`
+			if _, err := usageevent.New(db).InsertBatch(ctx, events); err != nil {
+				t.Fatalf("insert usage events: %v", err)
+			}
+			// Force event 1 into a legacy state requiring cache-accounting-v2 mutation.
+			archiveTestExec(t, db, `update usage_events set
+				cache_input_mode = '',
+				normalized_uncached_input_tokens = null,
+				normalized_total_input_tokens = null,
+				normalized_cache_read_tokens = null,
+				normalized_cache_creation_tokens = null
+			where id = 1`)
+			archiveTestExec(t, db, `update usage_hourly_aggregate_state set structure_revision = ?
+				where aggregate_name = ?`, tc.baseRevision, usageaggregate.AggregateName)
+			archiveTestExec(t, db, `update usage_data_migrations set
+				status = 'discovering', last_event_id = 0, target_event_id = 0,
+				processed_rows = 0, changed_rows = 0, applied_rows = 0,
+				started_at_ms = null, updated_at_ms = 0, finished_at_ms = null, last_error = null
+			where name = ?`, datamigration.UsageCacheAccountingMigrationName)
+
+			migrations := datamigration.New(db)
+			discovered, err := migrations.DiscoverUsageCacheAccounting(ctx)
+			if err != nil {
+				t.Fatalf("discover cache accounting migration: %v", err)
+			}
+			if discovered.Status != datamigration.StatusPending || discovered.StartedAtMS <= 0 || discovered.TargetEventID <= 0 {
+				t.Fatalf("unexpected discovered migration state: %#v", discovered)
+			}
+			var migrationState datamigration.State
+			for attempt := range 20 {
+				result, err := migrations.RunUsageCacheAccountingBatch(ctx, 10)
+				if err != nil {
+					t.Fatalf("run cache accounting migration batch %d: %v", attempt+1, err)
+				}
+				migrationState = result.State
+				if result.Completed {
+					break
+				}
+			}
+			if migrationState.Status != datamigration.StatusCompleted || migrationState.ChangedRows == 0 {
+				t.Fatalf("migration did not complete with changes: %#v", migrationState)
+			}
+
+			wantRevision := tc.baseRevision + usageaggregate.CacheAccountingV2RevisionMarker(
+				migrationState.StartedAtMS,
+				migrationState.TargetEventID,
+			)
+			gotRevision := archiveTestString(t, db, `select structure_revision
+				from usage_hourly_aggregate_state where aggregate_name = ?`, usageaggregate.AggregateName)
+			if gotRevision != wantRevision {
+				t.Fatalf("hourly aggregate structure_revision = %q, want %q", gotRevision, wantRevision)
+			}
+
+			catchUpHourlyAggregate(t, ctx, db, 50_000)
+			catchUpDeleteReadiness(t, ctx, db, 50_020)
+
+			repo := New(db)
+			run, err := repo.CreateRun(ctx, "partial-v2-"+fmt.Sprint(time.Now().UnixNano()), 2_500, 50_100)
+			if err != nil {
+				t.Fatalf("create partial archive run: %v", err)
+			}
+			if run.EventCount != 2 || run.TargetEventID != 2 {
+				t.Fatalf("partial archive run = %#v, want 2 events targeting id 2", run)
+			}
+			if _, err := repo.BeginArchive(ctx, run.ID, 50_101); err != nil {
+				t.Fatalf("begin archive: %v", err)
+			}
+			records, err := repo.Records(ctx, run.ID, 0, 100, 1<<30)
+			if err != nil {
+				t.Fatalf("read archive records: %v", err)
+			}
+			if _, err := repo.RecordSegment(ctx, run.ID, archiveTestSegment(run.ID, records), archiveRecordRefs(records), 50_102); err != nil {
+				t.Fatalf("record segment: %v", err)
+			}
+			if _, err := repo.MarkArchived(ctx, run.ID, "archive-digest", run.ID+"/manifest.json", "manifest-sha256", 50_103); err != nil {
+				t.Fatalf("mark archived: %v", err)
+			}
+			if _, err := repo.BeginVerification(ctx, run.ID, 50_104); err != nil {
+				t.Fatalf("begin verification: %v", err)
+			}
+
+			var aggCoverage int64
+			if err := db.QueryRowContext(ctx, `select coverage_event_id
+				from usage_hourly_aggregate_state where aggregate_name = ?`, usageaggregate.AggregateName).Scan(&aggCoverage); err != nil {
+				t.Fatalf("read aggregate coverage: %v", err)
+			}
+			if aggCoverage <= run.TargetEventID {
+				t.Fatalf("aggregate coverage=%d, want > run.TargetEventID=%d", aggCoverage, run.TargetEventID)
+			}
+
+			verified, err := repo.MarkVerified(ctx, run.ID, 50_105)
+			if err != nil {
+				t.Fatalf("MarkVerified with completed cache-accounting-v2 revision failed: %v", err)
+			}
+			if verified.Status != StatusVerified {
+				t.Fatalf("verified status = %q, want %q", verified.Status, StatusVerified)
+			}
+
+			if _, err := repo.BeginDelete(ctx, run.ID, 50_106); err != nil {
+				t.Fatalf("BeginDelete with completed cache-accounting-v2 revision failed: %v", err)
+			}
+			deleted, err := repo.DeleteBatch(ctx, run.ID, 10, 50_107)
+			if err != nil {
+				t.Fatalf("DeleteBatch with completed cache-accounting-v2 revision failed: %v", err)
+			}
+			if !deleted.Completed || deleted.Run.Status != StatusCompleted || deleted.Run.DeletedEventCount != 2 {
+				t.Fatalf("deleted result = %#v, want completed with 2 deleted events", deleted)
+			}
+
+			var remainingRaw int64
+			if err := db.QueryRowContext(ctx, `select count(*) from usage_events`).Scan(&remainingRaw); err != nil {
+				t.Fatalf("count remaining raw events: %v", err)
+			}
+			if remainingRaw != 1 {
+				t.Fatalf("remaining raw events = %d, want 1 hot event preserved", remainingRaw)
+			}
+		})
+	}
+}
+
+func TestRepositoryVerifyAndDeleteRejectInvalidCacheAccountingRevisionAndCoverage(t *testing.T) {
+	const (
+		startedAtMS = int64(1700000000000)
+		targetID    = int64(2)
+	)
+	marker := usageaggregate.CacheAccountingV2RevisionMarker(startedAtMS, targetID)
+	validRev := usageaggregate.StructureRevision + marker
+
+	setupArchivedWithMigrationRev := func(t *testing.T, suffix string) (*sql.DB, *Repository, Run) {
+		t.Helper()
+		db, repo, verifiedRun := prepareVerifiedArchiveRun(t, "v2-reject-"+suffix)
+		ctx := context.Background()
+		archiveTestExec(t, db, `update usage_data_migrations set
+			status = ?, started_at_ms = ?, target_event_id = ?, last_event_id = ?
+		where name = ?`, datamigration.StatusCompleted, startedAtMS, targetID, targetID, datamigration.UsageCacheAccountingMigrationName)
+		archiveTestExec(t, db, `update usage_hourly_aggregate_state set structure_revision = ?
+			where aggregate_name = ?`, validRev, usageaggregate.AggregateName)
+		archiveTestExec(t, db, `update usage_event_identity_ledger set aggregate_structure_revision = ?`, validRev)
+		// Reset run back to verifying so we can test both MarkVerified and BeginDelete gates cleanly.
+		archiveTestExec(t, db, `update usage_archive_runs set status = ?, verified_at_ms = null where id = ?`, StatusVerifying, verifiedRun.ID)
+		run, err := repo.Run(ctx, verifiedRun.ID)
+		if err != nil {
+			t.Fatalf("reload verifying run: %v", err)
+		}
+		return db, repo, run
+	}
+
+	tests := []struct {
+		name              string
+		mutate            func(*testing.T, *sql.DB, Run)
+		wantVerifyErrText string
+	}{
+		{
+			name: "mismatched migration started_at_ms",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `update usage_data_migrations set started_at_ms = ? where name = ?`,
+					startedAtMS+1, datamigration.UsageCacheAccountingMigrationName)
+			},
+			wantVerifyErrText: "incompatible structure revision",
+		},
+		{
+			name: "mismatched migration target_event_id",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `update usage_data_migrations set target_event_id = ? where name = ?`,
+					targetID+1, datamigration.UsageCacheAccountingMigrationName)
+			},
+			wantVerifyErrText: "incompatible structure revision",
+		},
+		{
+			name: "uncompleted cache accounting migration",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `update usage_data_migrations set status = ? where name = ?`,
+					datamigration.StatusRunning, datamigration.UsageCacheAccountingMigrationName)
+			},
+			wantVerifyErrText: "incompatible structure revision",
+		},
+		{
+			name: "missing cache accounting migration row",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `delete from usage_data_migrations where name = ?`,
+					datamigration.UsageCacheAccountingMigrationName)
+			},
+			wantVerifyErrText: "incompatible structure revision",
+		},
+		{
+			name: "missing identity ledger coverage for migration revision",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `update usage_event_identity_ledger set aggregate_structure_revision = ?`,
+					usageaggregate.StructureRevision)
+			},
+			wantVerifyErrText: "identity coverage=0",
+		},
+		{
+			name: "mismatched persisted aggregate revision setting",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `insert into settings(key, value, updated_at_ms) values (?, ?, 1)
+					on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+					datamigration.UsageCacheAccountingAggregateRevisionKey,
+					usageaggregate.StructureRevision+usageaggregate.CacheAccountingV2RevisionMarker(startedAtMS+99, targetID),
+				)
+			},
+			wantVerifyErrText: "incompatible structure revision",
+		},
+		{
+			name: "hourly aggregate coverage below target",
+			mutate: func(t *testing.T, db *sql.DB, run Run) {
+				archiveTestExec(t, db, `update usage_hourly_aggregate_state set coverage_event_id = ?
+					where aggregate_name = ?`, run.TargetEventID-1, usageaggregate.AggregateName)
+			},
+			wantVerifyErrText: "coverage watermark below run target",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, repo, run := setupArchivedWithMigrationRev(t, fmt.Sprint(time.Now().UnixNano()))
+			tc.mutate(t, db, run)
+
+			if _, err := repo.MarkVerified(ctx, run.ID, 60_000); !errors.Is(err, ErrCoverageIncomplete) {
+				t.Fatalf("MarkVerified error = %v, want ErrCoverageIncomplete", err)
+			} else if !strings.Contains(err.Error(), tc.wantVerifyErrText) {
+				t.Fatalf("MarkVerified error = %q, want substring %q", err.Error(), tc.wantVerifyErrText)
+			}
+
+			// Even if the run were already marked verified, BeginDelete must still reject it.
+			archiveTestExec(t, db, `update usage_archive_runs set status = ?, verified_at_ms = 60000 where id = ?`, StatusVerified, run.ID)
+			if _, err := repo.BeginDelete(ctx, run.ID, 60_001); !errors.Is(err, ErrCoverageIncomplete) {
+				t.Fatalf("BeginDelete error = %v, want ErrCoverageIncomplete", err)
+			}
+		})
+	}
+}
+
+func TestValidateHourlyAggregateCoverageDiagnostics(t *testing.T) {
+	validMigration := cacheAccountingMigrationCoverageState{
+		Exists:        true,
+		Status:        datamigration.StatusCompleted,
+		StartedAtMS:   1700000000000,
+		TargetEventID: 10,
+	}
+
+	tests := []struct {
+		name        string
+		state       hourlyAggregateCoverageState
+		wantPhrase  string
+		wantContext string
+	}{
+		{
+			name: "incompatible schema version",
+			state: hourlyAggregateCoverageState{
+				SchemaVersion:     99,
+				StructureRevision: usageaggregate.StructureRevision,
+				Status:            derivedStatusReady,
+				CoverageEventID:   10,
+			},
+			wantPhrase:  "incompatible schema version",
+			wantContext: "schema=99",
+		},
+		{
+			name: "incompatible structure revision",
+			state: hourlyAggregateCoverageState{
+				SchemaVersion:     usageaggregate.SchemaVersion,
+				StructureRevision: "stale-revision",
+				Status:            derivedStatusReady,
+				CoverageEventID:   10,
+			},
+			wantPhrase:  "incompatible structure revision",
+			wantContext: `revision="stale-revision"`,
+		},
+		{
+			name: "status not archive-ready",
+			state: hourlyAggregateCoverageState{
+				SchemaVersion:     usageaggregate.SchemaVersion,
+				StructureRevision: usageaggregate.StructureRevision,
+				Status:            "backfilling",
+				CoverageEventID:   10,
+			},
+			wantPhrase:  "status is not archive-ready",
+			wantContext: "status=backfilling",
+		},
+		{
+			name: "coverage watermark below run target",
+			state: hourlyAggregateCoverageState{
+				SchemaVersion:     usageaggregate.SchemaVersion,
+				StructureRevision: usageaggregate.StructureRevision,
+				Status:            derivedStatusReady,
+				CoverageEventID:   9,
+			},
+			wantPhrase:  "coverage watermark below run target",
+			wantContext: "coverage=9 target=10",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateHourlyAggregateCoverage(Run{TargetEventID: 10}, tc.state, validMigration)
+			if !errors.Is(err, ErrCoverageIncomplete) {
+				t.Fatalf("error = %v, want ErrCoverageIncomplete", err)
+			}
+			msg := err.Error()
+			for _, required := range []string{tc.wantPhrase, tc.wantContext, "coverage=", "target=", "schema=", "revision=", "status="} {
+				if !strings.Contains(msg, required) {
+					t.Fatalf("diagnostic error %q missing %q", msg, required)
+				}
+			}
+		})
+	}
+}
+
+func TestRepositoryPartialArchiveSurvivesNoOpSemanticsRediscoveryAfterCacheAccountingMutation(t *testing.T) {
+	insertNoOpSemanticsCandidate := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		archiveTestExec(t, db, `insert into usage_events (
+			event_hash, timestamp_ms, timestamp, provider, executor_type, model,
+			cache_input_mode, input_tokens, output_tokens, reasoning_tokens,
+			cached_tokens, cache_tokens, cache_read_tokens, cache_creation_tokens,
+			normalized_uncached_input_tokens, normalized_total_input_tokens,
+			normalized_cache_read_tokens, normalized_cache_creation_tokens,
+			total_tokens, raw_json, created_at_ms
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			canonicalArchiveTestHash("noop-rediscovery-hot-event"),
+			int64(4_000),
+			"1970-01-01T00:00:04Z",
+			"workbuddy",
+			"executorAdapter",
+			"Deepseek-V4.1-Flash",
+			"separate_from_input",
+			int64(233705),
+			int64(1148),
+			int64(458),
+			int64(232576),
+			int64(0),
+			int64(232576),
+			int64(0),
+			int64(233705),
+			int64(466281),
+			int64(232576),
+			int64(0),
+			int64(234854),
+			`{"tokens":{"input_tokens":233705,"output_tokens":1148,"reasoning_tokens":458,"cached_tokens":232576,"cache_read_tokens":232576,"cache_creation_tokens":0,"total_tokens":234854},"accounting_version":2,"token_breakdown":{"schema_version":2,"quality":"complete","total_tokens":234853,"input":{"total_tokens":233705,"uncached_tokens":1129,"cache_read_tokens":232576,"cache_write_tokens":0},"output":{"total_tokens":1148,"non_reasoning_tokens":690,"reasoning_tokens":458},"unclassified_tokens":0}}`,
+			int64(4_000),
+		)
+	}
+
+	runMigrationToCompletion := func(t *testing.T, ctx context.Context, migrations datamigration.Repository) datamigration.State {
+		t.Helper()
+		var state datamigration.State
+		for attempt := range 20 {
+			result, err := migrations.RunUsageCacheAccountingBatch(ctx, 10)
+			if err != nil {
+				t.Fatalf("run cache accounting migration batch %d: %v", attempt+1, err)
+			}
+			state = result.State
+			if result.Completed {
+				return state
+			}
+		}
+		t.Fatalf("migration did not complete: %#v", state)
+		return state
+	}
+
+	verifyAndDeletePartialRun := func(t *testing.T, ctx context.Context, db *sql.DB, runID string, expectedRemainingRaw int64) {
+		t.Helper()
+		repo := New(db)
+		run, err := repo.CreateRun(ctx, runID, 2_500, 60_100)
+		if err != nil {
+			t.Fatalf("create partial archive run: %v", err)
+		}
+		if run.EventCount != 2 || run.TargetEventID != 2 {
+			t.Fatalf("partial archive run = %#v, want 2 events targeting id 2", run)
+		}
+		if _, err := repo.BeginArchive(ctx, run.ID, 60_101); err != nil {
+			t.Fatalf("begin archive: %v", err)
+		}
+		records, err := repo.Records(ctx, run.ID, 0, 100, 1<<30)
+		if err != nil {
+			t.Fatalf("read archive records: %v", err)
+		}
+		if _, err := repo.RecordSegment(ctx, run.ID, archiveTestSegment(run.ID, records), archiveRecordRefs(records), 60_102); err != nil {
+			t.Fatalf("record segment: %v", err)
+		}
+		if _, err := repo.MarkArchived(ctx, run.ID, "archive-digest", run.ID+"/manifest.json", "manifest-sha256", 60_103); err != nil {
+			t.Fatalf("mark archived: %v", err)
+		}
+		if _, err := repo.BeginVerification(ctx, run.ID, 60_104); err != nil {
+			t.Fatalf("begin verification: %v", err)
+		}
+		verified, err := repo.MarkVerified(ctx, run.ID, 60_105)
+		if err != nil {
+			t.Fatalf("MarkVerified after no-op rediscovery failed: %v", err)
+		}
+		if verified.Status != StatusVerified {
+			t.Fatalf("verified status = %q, want %q", verified.Status, StatusVerified)
+		}
+		if _, err := repo.BeginDelete(ctx, run.ID, 60_106); err != nil {
+			t.Fatalf("BeginDelete after no-op rediscovery failed: %v", err)
+		}
+		deleted, err := repo.DeleteBatch(ctx, run.ID, 10, 60_107)
+		if err != nil {
+			t.Fatalf("DeleteBatch after no-op rediscovery failed: %v", err)
+		}
+		if !deleted.Completed || deleted.Run.Status != StatusCompleted || deleted.Run.DeletedEventCount != 2 {
+			t.Fatalf("deleted result = %#v, want completed with 2 deleted events", deleted)
+		}
+		var remainingRaw int64
+		if err := db.QueryRowContext(ctx, `select count(*) from usage_events`).Scan(&remainingRaw); err != nil {
+			t.Fatalf("count remaining raw events: %v", err)
+		}
+		if remainingRaw != expectedRemainingRaw {
+			t.Fatalf("remaining raw events = %d, want %d", remainingRaw, expectedRemainingRaw)
+		}
+	}
+
+	t.Run("mutating pass then no-op semantics rediscovery", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		ctx := context.Background()
+
+		events := archiveTestEvents()
+		events[0].Provider = "anthropic"
+		events[0].ExecutorType = "ClaudeExecutor"
+		events[0].Model = "claude-sonnet-4"
+		events[0].InputTokens = 100
+		events[0].CacheReadTokens = 30
+		events[0].CachedTokens = 30
+		events[0].TotalTokens = 135
+		events[0].RawJSON = `{"tokens":{"input_tokens":100,"output_tokens":5,"cache_read_tokens":30,"total_tokens":135}}`
+		if _, err := usageevent.New(db).InsertBatch(ctx, events); err != nil {
+			t.Fatalf("insert usage events: %v", err)
+		}
+		archiveTestExec(t, db, `update usage_events set
+			cache_input_mode = '',
+			normalized_uncached_input_tokens = null,
+			normalized_total_input_tokens = null,
+			normalized_cache_read_tokens = null,
+			normalized_cache_creation_tokens = null
+		where id = 1`)
+		archiveTestExec(t, db, `update usage_data_migrations set
+			status = 'discovering', last_event_id = 0, target_event_id = 0,
+			processed_rows = 0, changed_rows = 0, applied_rows = 0,
+			started_at_ms = null, updated_at_ms = 0, finished_at_ms = null, last_error = null
+		where name = ?`, datamigration.UsageCacheAccountingMigrationName)
+
+		migrations := datamigration.New(db)
+		if _, err := migrations.DiscoverUsageCacheAccounting(ctx); err != nil {
+			t.Fatalf("discover pass 1: %v", err)
+		}
+		pass1 := runMigrationToCompletion(t, ctx, migrations)
+		if pass1.ChangedRows == 0 {
+			t.Fatalf("pass 1 changed rows = 0, want > 0")
+		}
+
+		// Add a 4th hot event that triggers rev 2->3 rediscovery with 0 changes.
+		insertNoOpSemanticsCandidate(t, db)
+		archiveTestExec(t, db, `insert into settings(key, value, updated_at_ms) values (?, '2', 1)
+			on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+			datamigration.UsageCacheAccountingSemanticsRevisionKey)
+
+		pass2Discovered, err := migrations.DiscoverUsageCacheAccounting(ctx)
+		if err != nil {
+			t.Fatalf("discover pass 2: %v", err)
+		}
+		if pass2Discovered.Status != datamigration.StatusPending || pass2Discovered.TargetEventID <= pass1.TargetEventID {
+			t.Fatalf("pass 2 discovered = %#v, want pending target > %d", pass2Discovered, pass1.TargetEventID)
+		}
+		pass2 := runMigrationToCompletion(t, ctx, migrations)
+		if pass2.ChangedRows != 0 {
+			t.Fatalf("pass 2 changed rows = %d, want 0", pass2.ChangedRows)
+		}
+
+		catchUpHourlyAggregate(t, ctx, db, 60_000)
+		catchUpDeleteReadiness(t, ctx, db, 60_020)
+		verifyAndDeletePartialRun(t, ctx, db, "noop-rediscovery-mutated", 2)
+	})
+
+	t.Run("pre-fix marked DB then no-op semantics rediscovery", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		ctx := context.Background()
+		if _, err := usageevent.New(db).InsertBatch(ctx, archiveTestEvents()); err != nil {
+			t.Fatalf("insert usage events: %v", err)
+		}
+		insertNoOpSemanticsCandidate(t, db)
+
+		const (
+			legacyStartedAtMS = int64(1700000000000)
+			legacyTargetID    = int64(3)
+		)
+		legacyRev := usageaggregate.StructureRevision + usageaggregate.CacheAccountingV2RevisionMarker(
+			legacyStartedAtMS,
+			legacyTargetID,
+		)
+		archiveTestExec(t, db, `update usage_data_migrations set
+			status = ?, last_event_id = ?, target_event_id = ?,
+			processed_rows = 3, changed_rows = 1, applied_rows = 1,
+			started_at_ms = ?, updated_at_ms = ?, finished_at_ms = ?, last_error = null
+		where name = ?`,
+			datamigration.StatusCompleted, legacyTargetID, legacyTargetID,
+			legacyStartedAtMS, legacyStartedAtMS, legacyStartedAtMS, datamigration.UsageCacheAccountingMigrationName,
+		)
+		archiveTestExec(t, db, `update usage_hourly_aggregate_state set structure_revision = ?
+			where aggregate_name = ?`, legacyRev, usageaggregate.AggregateName)
+		archiveTestExec(t, db, `delete from settings where key = ?`, datamigration.UsageCacheAccountingAggregateRevisionKey)
+		archiveTestExec(t, db, `insert into settings(key, value, updated_at_ms) values (?, '2', 1)
+			on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+			datamigration.UsageCacheAccountingSemanticsRevisionKey)
+
+		migrations := datamigration.New(db)
+		discovered, err := migrations.DiscoverUsageCacheAccounting(ctx)
+		if err != nil {
+			t.Fatalf("discover pre-fix DB rediscovery: %v", err)
+		}
+		if discovered.Status != datamigration.StatusPending || discovered.TargetEventID != 4 {
+			t.Fatalf("discovered = %#v, want pending target=4", discovered)
+		}
+		after := runMigrationToCompletion(t, ctx, migrations)
+		if after.ChangedRows != 0 || after.AggregateRevision != legacyRev {
+			t.Fatalf("after no-op rediscovery = %#v, want changed=0 and preserved revision %q", after, legacyRev)
+		}
+
+		catchUpHourlyAggregate(t, ctx, db, 60_000)
+		catchUpDeleteReadiness(t, ctx, db, 60_020)
+		verifyAndDeletePartialRun(t, ctx, db, "noop-rediscovery-legacy", 2)
+	})
+}
+
+func TestRepositoryUnmarkedBaseRevisionAllowsVerifyButBlocksDeleteWhenMigrationRowMissing(t *testing.T) {
+	db, repo, verifiedRun := prepareVerifiedArchiveRun(t, "unmarked-missing-migration")
+	ctx := context.Background()
+
+	archiveTestExec(t, db, `update usage_hourly_aggregate_state set structure_revision = ?
+		where aggregate_name = ?`, usageaggregate.StructureRevision, usageaggregate.AggregateName)
+	archiveTestExec(t, db, `update usage_event_identity_ledger set aggregate_structure_revision = ?`,
+		usageaggregate.StructureRevision)
+	archiveTestExec(t, db, `delete from usage_data_migrations where name = ?`,
+		datamigration.UsageCacheAccountingMigrationName)
+	archiveTestExec(t, db, `update usage_archive_runs set status = ?, verified_at_ms = null where id = ?`,
+		StatusVerifying, verifiedRun.ID)
+
+	verified, err := repo.MarkVerified(ctx, verifiedRun.ID, 70_000)
+	if err != nil {
+		t.Fatalf("MarkVerified with unmarked base revision and missing migration row failed: %v", err)
+	}
+	if verified.Status != StatusVerified {
+		t.Fatalf("verified status = %q, want %q", verified.Status, StatusVerified)
+	}
+
+	_, err = repo.BeginDelete(ctx, verifiedRun.ID, 70_001)
+	if !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("BeginDelete error = %v, want ErrCoverageIncomplete", err)
+	}
+	if !strings.Contains(err.Error(), "accounting migration state is missing") {
+		t.Fatalf("BeginDelete error = %q, want missing accounting migration state diagnostic", err.Error())
+	}
+}
+
+func TestRepositoryMigrationCoverageQueryErrorPropagates(t *testing.T) {
+	db, repo, verifiedRun := prepareVerifiedArchiveRun(t, "migration-scan-err")
+	ctx := context.Background()
+
+	// Corrupt started_at_ms with non-integer text so scanning into sql.NullInt64 fails.
+	archiveTestExec(t, db, `update usage_data_migrations set started_at_ms = 'corrupt-int' where name = ?`,
+		datamigration.UsageCacheAccountingMigrationName)
+	archiveTestExec(t, db, `update usage_archive_runs set status = ?, verified_at_ms = null where id = ?`,
+		StatusVerifying, verifiedRun.ID)
+
+	_, verifyErr := repo.MarkVerified(ctx, verifiedRun.ID, 71_000)
+	if verifyErr == nil {
+		t.Fatal("MarkVerified succeeded with corrupted started_at_ms, want scan error")
+	}
+	if errors.Is(verifyErr, ErrCoverageIncomplete) || errors.Is(verifyErr, sql.ErrNoRows) {
+		t.Fatalf("MarkVerified error = %v, want raw scan error propagated instead of ErrCoverageIncomplete/ErrNoRows", verifyErr)
+	}
+
+	archiveTestExec(t, db, `update usage_archive_runs set status = ?, verified_at_ms = 71000 where id = ?`,
+		StatusVerified, verifiedRun.ID)
+	_, deleteErr := repo.BeginDelete(ctx, verifiedRun.ID, 71_001)
+	if deleteErr == nil {
+		t.Fatal("BeginDelete succeeded with corrupted started_at_ms, want scan error")
+	}
+	if errors.Is(deleteErr, ErrCoverageIncomplete) || errors.Is(deleteErr, sql.ErrNoRows) {
+		t.Fatalf("BeginDelete error = %v, want raw scan error propagated instead of ErrCoverageIncomplete/ErrNoRows", deleteErr)
+	}
 }
