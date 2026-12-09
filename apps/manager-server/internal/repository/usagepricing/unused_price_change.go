@@ -9,7 +9,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
@@ -205,7 +204,7 @@ func canBypassIncompleteRetainedHistoryTx(
 	err = tx.QueryRowContext(ctx, `select
 		schema_version, structure_revision, status, coverage_event_id
 		from usage_hourly_aggregate_state
-		where aggregate_name = ?`, usageaggregate.AggregateName).Scan(
+		where aggregate_name = ?`, usageidentity.HourlyCoreAggregateName).Scan(
 		&hourlySchemaVersion,
 		&hourlyRevision,
 		&hourlyStatus,
@@ -229,14 +228,14 @@ func canBypassIncompleteRetainedHistoryTx(
 		usageCacheAccountingAggregateRevisionKey,
 		usageCacheAccountingMigrationName,
 	).Scan(&migStatus, &startedAtMS, &targetEventID, &aggregateRevision)
-	var migration usageaggregate.CacheAccountingMigrationContext
+	var migration usageidentity.CacheAccountingMigrationContext
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		migration = usageaggregate.CacheAccountingMigrationContext{}
+		migration = usageidentity.CacheAccountingMigrationContext{}
 	case err != nil:
 		return false, "", err
 	default:
-		migration = usageaggregate.CacheAccountingMigrationContext{
+		migration = usageidentity.CacheAccountingMigrationContext{
 			Completed:                  migStatus == usageCacheAccountingCompletedStatus,
 			PersistedAggregateRevision: aggregateRevision.String,
 			StartedAtMS:                startedAtMS.Int64,
@@ -244,10 +243,10 @@ func canBypassIncompleteRetainedHistoryTx(
 		}
 	}
 
-	if hourlySchemaVersion != usageaggregate.SchemaVersion ||
+	if hourlySchemaVersion != usageidentity.HourlyCoreSchemaVersion ||
 		hourlyStatus != "ready" ||
 		hourlyCoverage < maxDeletedRefEventID ||
-		!usageaggregate.IsCurrentStructureRevisionWithMigration(hourlyRevision, migration) {
+		!usageidentity.IsCurrentHourlyCoreStructureRevisionWithMigration(hourlyRevision, migration) {
 		return false, "hourly_core does not cover deleted archive history", nil
 	}
 
