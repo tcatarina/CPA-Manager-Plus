@@ -66,6 +66,12 @@ type DataMigrationBatchResult = datamigration.BatchResult
 
 var DefaultCodexInspectionConfig = model.DefaultCodexInspectionConfig
 var NormalizeCodexInspectionConfig = model.NormalizeCodexInspectionConfig
+var (
+	ErrUsageHourlyIdentityRepairInvalidRequest    = usageaggregate.ErrHourlyIdentityRepairInvalidRequest
+	ErrUsageHourlyIdentityRepairSourceIncomplete  = usageaggregate.ErrHourlyIdentityRepairSourceIncomplete
+	ErrUsageHourlyIdentityRepairNotReady          = usageaggregate.ErrHourlyIdentityRepairNotReady
+	ErrUsageHourlyIdentityRepairMaintenanceLocked = usageaggregate.ErrHourlyIdentityRepairMaintenanceLocked
+)
 
 // Aggregation result types re-exported for service-layer consumers.
 type Aggregate = usageevent.Aggregate
@@ -104,6 +110,9 @@ type UsageHourlyAggregateState = usageaggregate.State
 type UsageHourlyAggregateCatchUpResult = usageaggregate.CatchUpResult
 type UsageHourlyAggregateFilter = usageaggregate.Filter
 type UsageHourlyAggregateRow = usageaggregate.Row
+type UsageHourlyIdentityRepairOptions = usageaggregate.HourlyIdentityRepairOptions
+type UsageHourlyIdentityRepairBucketResult = usageaggregate.HourlyIdentityRepairBucketResult
+type UsageHourlyIdentityRepairResult = usageaggregate.HourlyIdentityRepairResult
 type UsagePricingState = usagepricing.State
 type UsagePricingCatchUpResult = usagepricing.CatchUpResult
 type UsagePricingHourlyFilter = usagepricing.HourlyFilter
@@ -523,6 +532,13 @@ func (s *Store) UsageHourlyAggregateState(ctx context.Context) (UsageHourlyAggre
 
 func (s *Store) UsageHourlyAggregateRows(ctx context.Context, filter UsageHourlyAggregateFilter) ([]UsageHourlyAggregateRow, UsageHourlyAggregateState, bool, error) {
 	return s.UsageAggregates.LoadRows(ctx, filter)
+}
+
+func (s *Store) RepairUsageHourlyAggregateIdentity(
+	ctx context.Context,
+	options UsageHourlyIdentityRepairOptions,
+) (UsageHourlyIdentityRepairResult, error) {
+	return s.UsageAggregates.RepairHourlyIdentity(ctx, options)
 }
 
 func (s *Store) ActiveUsageArchiveRun(ctx context.Context) (UsageArchiveRun, bool, error) {
