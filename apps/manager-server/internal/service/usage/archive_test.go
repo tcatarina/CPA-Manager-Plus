@@ -3462,3 +3462,89 @@ func TestUsageArchiveBeginDeleteFailureRecordsErrorOnlyWhenAlreadyDeleting(t *te
 		}
 	})
 }
+
+func TestUsageArchiveServiceResumeRejectsRawLossBeyondNextBatchWindow(t *testing.T) {
+	for _, mode := range []string{"persisted_deleting_crash_restart", "failed_deleting_retry"} {
+		t.Run(mode, func(t *testing.T) {
+			service, st, rawDB, archiveDirectory := newRawArchiveTestService(t, 3, 1)
+			ctx := context.Background()
+			insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+			catchUpUsageAggregate(t, st)
+
+			created, err := service.CreateArchive(ctx, 4_000)
+			if err != nil {
+				t.Fatalf("create archive: %v", err)
+			}
+			if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+				t.Fatalf("archive run: %v", err)
+			}
+			if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+				t.Fatalf("verify archive: %v", err)
+			}
+
+			if mode == "persisted_deleting_crash_restart" {
+				// Simulate crash directly after committing batch 1 while run remains StatusDeleting.
+				if _, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli()); err != nil {
+					t.Fatalf("begin delete: %v", err)
+				}
+				first, err := st.UsageArchives.DeleteBatch(ctx, created.Run.ID, 1, time.Now().UnixMilli())
+				if err != nil || first.Deleted != 1 || first.Completed || first.Run.Status != usagearchive.StatusDeleting {
+					t.Fatalf("first delete batch = %#v err=%v", first, err)
+				}
+			} else {
+				// Interrupt after batch 1 through the service so run transitions to StatusFailed (ResumeStatus=StatusDeleting).
+				interrupted := errors.New("simulated interruption after delete batch")
+				fired := false
+				service.archive.testHook = func(point string) error {
+					if point == "delete_batch_committed" && !fired {
+						fired = true
+						return interrupted
+					}
+					return nil
+				}
+				if _, err := service.DeleteArchive(ctx, created.Run.ID); !errors.Is(err, interrupted) {
+					t.Fatalf("delete interruption error = %v, want %v", err, interrupted)
+				}
+			}
+
+			// Externally remove raw row id=3, which lies beyond batch 2's DeleteBatchSize=1 window (id=2).
+			if _, err := rawDB.ExecContext(ctx, `delete from usage_events where id = 3`); err != nil {
+				t.Fatalf("delete later raw event: %v", err)
+			}
+
+			restarted := New(st, WithArchive(ArchiveConfig{
+				Directory:             archiveDirectory,
+				SegmentEventLimit:     3,
+				DeleteBatchSize:       1,
+				AggregateReadsEnabled: true,
+			}))
+			if _, err := restarted.ResumeArchive(ctx, created.Run.ID); !errors.Is(err, ErrArchiveCoverageIncomplete) {
+				t.Fatalf("restarted ResumeArchive error = %v, want ErrArchiveCoverageIncomplete", err)
+			}
+
+			persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+			if err != nil {
+				t.Fatalf("reload persisted run: %v", err)
+			}
+			if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusDeleting ||
+				persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 {
+				t.Fatalf("persisted run after rejected resume = status:%q resume:%q deleted:%d last_id:%d, want failed/deleting/1/1",
+					persisted.Status, persisted.ResumeStatus, persisted.DeletedEventCount, persisted.LastDeletedEventID)
+			}
+			var row2Present, deletedRefs int64
+			if err := rawDB.QueryRowContext(ctx, `select
+				(select count(*) from usage_events where id = 2),
+				(select count(*) from usage_archive_event_refs where run_id = ? and raw_deleted_at_ms is not null)`,
+				created.Run.ID,
+			).Scan(&row2Present, &deletedRefs); err != nil {
+				t.Fatalf("inspect post-resume state: %v", err)
+			}
+			if row2Present != 1 || deletedRefs != 1 {
+				t.Fatalf("post-resume state row2Present=%d deletedRefs=%d, want 1/1 (batch 2 must not run)", row2Present, deletedRefs)
+			}
+			if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+				t.Fatalf("maintenance lock after rejected resume: locked=%v err=%v, want false/nil", locked, err)
+			}
+		})
+	}
+}
