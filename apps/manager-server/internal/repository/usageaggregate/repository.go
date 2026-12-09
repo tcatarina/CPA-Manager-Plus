@@ -135,6 +135,7 @@ type Repository interface {
 	State(ctx context.Context) (State, error)
 	LoadRows(ctx context.Context, filter Filter) ([]Row, State, bool, error)
 	LoadRowsTx(ctx context.Context, tx *sql.Tx, filter Filter) ([]Row, State, bool, error)
+	RepairHourlyIdentity(ctx context.Context, options HourlyIdentityRepairOptions) (HourlyIdentityRepairResult, error)
 }
 
 type State struct {
