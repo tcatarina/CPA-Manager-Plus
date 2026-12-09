@@ -279,6 +279,58 @@ func ModelPriceStructureRevision(prices map[string]ModelPrice) string {
 	return modelPriceStructureRevisionVersion + ":" + hex.EncodeToString(hash.Sum(nil))
 }
 
+// StructurallyChangedModelPriceKeys returns the sorted list of model IDs whose
+// membership or sorted context-tier thresholds differ between before and after.
+// Rate-only, service-tier-only, and metadata changes do not affect structure
+// revision and are omitted.
+func StructurallyChangedModelPriceKeys(before, after map[string]ModelPrice) []string {
+	seen := make(map[string]struct{}, len(before)+len(after))
+	for modelID := range before {
+		seen[modelID] = struct{}{}
+	}
+	for modelID := range after {
+		seen[modelID] = struct{}{}
+	}
+	changed := make([]string, 0)
+	for modelID := range seen {
+		beforePrice, inBefore := before[modelID]
+		afterPrice, inAfter := after[modelID]
+		if inBefore != inAfter || !equalContextTierThresholds(beforePrice.ContextTiers, afterPrice.ContextTiers) {
+			changed = append(changed, modelID)
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+func equalContextTierThresholds(before, after []ModelPriceContextTier) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	if len(before) == 0 {
+		return true
+	}
+	beforeThresholds := sortedContextTierThresholds(before)
+	afterThresholds := sortedContextTierThresholds(after)
+	for i := range beforeThresholds {
+		if beforeThresholds[i] != afterThresholds[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedContextTierThresholds(tiers []ModelPriceContextTier) []int64 {
+	thresholds := make([]int64, len(tiers))
+	for i, tier := range tiers {
+		thresholds[i] = tier.ThresholdTokens
+	}
+	sort.Slice(thresholds, func(i, j int) bool {
+		return thresholds[i] < thresholds[j]
+	})
+	return thresholds
+}
+
 func ValidateModelPrice(modelID string, price ModelPrice) error {
 	if strings.TrimSpace(modelID) == "" {
 		return errors.New("model is required")

@@ -3,6 +3,8 @@ package modelprice
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,11 +13,13 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 func TestHandleUsageSummaryUsesQueryLimitAndPanelAuthorization(t *testing.T) {
@@ -309,4 +313,123 @@ func TestHandleRuntimeModels_AuthorizationAndResponse(t *testing.T) {
 	if status.Count != 2 || status.UnpricedCount != 2 {
 		t.Fatalf("expected count=2 and unpricedCount=2, got %d, %d", status.Count, status.UnpricedCount)
 	}
+}
+
+func TestHandleModelPricesPutAndSyncUnusedModelAllowedWithoutRetainedProjection(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	ctx := context.Background()
+
+	initialPrices := map[string]store.ModelPrice{
+		"model-a": {Prompt: 1.0, Completion: 2.0},
+	}
+	if err := st.ModelPrices.ReplaceAll(ctx, initialPrices); err != nil {
+		t.Fatalf("initial ReplaceAll: %v", err)
+	}
+	if _, err := st.UsageEvents.InsertBatch(ctx, []usage.Event{
+		{
+			EventHash:      handlerTestEventHash("handler-arch-1"),
+			TimestampMS:    3_600_001,
+			Timestamp:      "2026-01-01T01:00:00Z",
+			Model:          "model-a",
+			RequestedModel: "model-a",
+			InputTokens:    100,
+			OutputTokens:   50,
+			TotalTokens:    150,
+			CreatedAtMS:    3_600_001,
+		},
+	}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := st.CatchUpUsageHourlyAggregate(ctx, 100, 10_000); err != nil {
+		t.Fatalf("CatchUpUsageHourlyAggregate: %v", err)
+	}
+	if _, err := st.CatchUpUsagePricing(ctx, 100, 10_000); err != nil {
+		t.Fatalf("CatchUpUsagePricing: %v", err)
+	}
+	if _, err := st.CatchUpUsageMonitoringStats(ctx, 100, 10_000); err != nil {
+		t.Fatalf("CatchUpUsageMonitoringStats: %v", err)
+	}
+
+	rawDB, err := sqliterepo.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`pragma foreign_keys = off`); err != nil {
+		t.Fatalf("disable foreign keys: %v", err)
+	}
+	if _, err := rawDB.Exec(`insert into usage_archive_event_refs(
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+	) values(?, 'run-1', 1, 1, 3600001, 11000, 12000)`, handlerTestEventHash("handler-arch-1")); err != nil {
+		t.Fatalf("insert archive ref: %v", err)
+	}
+	if _, err := rawDB.Exec(`delete from usage_events where id = 1`); err != nil {
+		t.Fatalf("delete raw event: %v", err)
+	}
+
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		_, _ = rec.Write([]byte(`{
+			"model-c": {"input_cost_per_token": 0.000005, "output_cost_per_token": 0.000006}
+		}`))
+		return rec.Result(), nil
+	})
+	defer func() { http.DefaultTransport = oldTransport }()
+
+	syncURL := "http://mock-upstream-litellm/prices"
+	handler := &Handler{App: &app.Context{
+		Config:            cfg,
+		AdminAuthService:  adminauthsvc.New(cfg, st),
+		ModelPriceService: modelpricesvc.New(st, &syncURL),
+	}}
+
+	// PUT adding unused model-b should return 200 and advance revisions in place.
+	putBody := []byte(`{"prices":{"model-a":{"prompt":1.0,"completion":2.0},"model-b":{"prompt":3.0,"completion":4.0}}}`)
+	putReq := httptest.NewRequest(http.MethodPut, "/v0/management/model-prices", bytes.NewReader(putBody))
+	putReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	putReq.Header.Set("Content-Type", "application/json")
+	putRec := httptest.NewRecorder()
+	handler.Handle(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d, want 200 body = %s", putRec.Code, putRec.Body.String())
+	}
+
+	// POST sync adding unused model-c should return 200 and advance revisions in place.
+	syncBody := []byte(`{"models":["model-c"]}`)
+	syncReq := httptest.NewRequest(http.MethodPost, "/v0/management/model-prices/sync", bytes.NewReader(syncBody))
+	syncReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	syncReq.Header.Set("Content-Type", "application/json")
+	syncRec := httptest.NewRecorder()
+	handler.Handle(syncRec, syncReq)
+	if syncRec.Code != http.StatusOK {
+		t.Fatalf("POST sync status = %d, want 200 body = %s", syncRec.Code, syncRec.Body.String())
+	}
+
+	allPrices, err := st.ModelPrices.LoadAll(ctx)
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	wantRev := usageidentity.PricingStructureRevision(model.ModelPriceStructureRevision(allPrices))
+	pricingState, err := st.UsagePricingState(ctx)
+	if err != nil {
+		t.Fatalf("UsagePricingState: %v", err)
+	}
+	statsState, err := st.UsageMonitoringState(ctx, usagemonitoring.StatsRollupName)
+	if err != nil {
+		t.Fatalf("UsageMonitoringState: %v", err)
+	}
+	if pricingState.Status != "ready" || pricingState.StructureRevision != wantRev {
+		t.Fatalf("pricingState = %#v, want ready at %q", pricingState, wantRev)
+	}
+	if statsState.Status != "ready" || statsState.StructureRevision != wantRev {
+		t.Fatalf("statsState = %#v, want ready at %q", statsState, wantRev)
+	}
+}
+
+func handlerTestEventHash(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return hex.EncodeToString(sum[:])
 }
