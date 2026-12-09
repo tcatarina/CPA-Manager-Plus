@@ -1936,13 +1936,18 @@ func TestRepositoryDeleteRejectsFailedPricingAfterNonTransientCatchUpError(t *te
 
 func prepareVerifiedArchiveRun(t *testing.T, runID string) (*sql.DB, *Repository, Run) {
 	t.Helper()
+	return prepareVerifiedArchiveRunWithEvents(t, runID, archiveTestEvents()[:2], 2_500)
+}
+
+func prepareVerifiedArchiveRunWithEvents(t *testing.T, runID string, events []model.UsageEvent, cutoffMS int64) (*sql.DB, *Repository, Run) {
+	t.Helper()
 	db := openArchiveTestDB(t)
 	ctx := context.Background()
-	if _, err := usageevent.New(db).InsertBatch(ctx, archiveTestEvents()[:2]); err != nil {
+	if _, err := usageevent.New(db).InsertBatch(ctx, events); err != nil {
 		t.Fatalf("insert usage events: %v", err)
 	}
 	repository := New(db)
-	run, err := repository.CreateRun(ctx, runID, 2_500, 50_000)
+	run, err := repository.CreateRun(ctx, runID, cutoffMS, 50_000)
 	if err != nil {
 		t.Fatalf("create archive run: %v", err)
 	}
@@ -3136,5 +3141,611 @@ func TestRepositoryMigrationCoverageQueryErrorPropagates(t *testing.T) {
 	}
 	if errors.Is(deleteErr, ErrCoverageIncomplete) || errors.Is(deleteErr, sql.ErrNoRows) {
 		t.Fatalf("BeginDelete error = %v, want raw scan error propagated instead of ErrCoverageIncomplete/ErrNoRows", deleteErr)
+	}
+}
+
+func archiveTestQueryPlan(t *testing.T, ctx context.Context, db *sql.DB, query string, args ...any) string {
+	t.Helper()
+	rows, err := db.QueryContext(ctx, "explain query plan "+query, args...)
+	if err != nil {
+		t.Fatalf("explain query plan failed: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatalf("scan query plan: %v", err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate query plan: %v", err)
+	}
+	return strings.Join(details, "\n")
+}
+
+func TestRepositoryDeleteBatchQueriesUseRefDeletedIndexWithoutTempBTree(t *testing.T) {
+	db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "delete-plan-check", archiveTestEvents(), 4_000)
+	ctx := context.Background()
+
+	assertPerBatchPlans := func(phase string) {
+		t.Helper()
+		candidatesPlan := archiveTestQueryPlan(t, ctx, db, deleteBatchCandidatesQuery, run.ID, int64(0), 1000)
+		if !strings.Contains(candidatesPlan, "idx_usage_archive_event_refs_run_deleted") {
+			t.Fatalf("%s: deleteBatchCandidatesQuery plan missing idx_usage_archive_event_refs_run_deleted:\n%s", phase, candidatesPlan)
+		}
+		if strings.Contains(candidatesPlan, "TEMP B-TREE") {
+			t.Fatalf("%s: deleteBatchCandidatesQuery plan uses TEMP B-TREE:\n%s", phase, candidatesPlan)
+		}
+		if strings.Contains(candidatesPlan, "SCAN archived") || strings.Contains(candidatesPlan, "SCAN usage_archive_event_refs") {
+			t.Fatalf("%s: deleteBatchCandidatesQuery plan scans archive refs:\n%s", phase, candidatesPlan)
+		}
+		if !strings.Contains(candidatesPlan, "INTEGER PRIMARY KEY") {
+			t.Fatalf("%s: deleteBatchCandidatesQuery plan missing INTEGER PRIMARY KEY lookup on usage_events:\n%s", phase, candidatesPlan)
+		}
+
+		watermarkPlan := archiveTestQueryPlan(t, ctx, db, deleteBatchWatermarkCheckQuery, run.ID, int64(1))
+		if !strings.Contains(watermarkPlan, "idx_usage_archive_event_refs_run_deleted") {
+			t.Fatalf("%s: deleteBatchWatermarkCheckQuery plan missing idx_usage_archive_event_refs_run_deleted:\n%s", phase, watermarkPlan)
+		}
+		if strings.Contains(watermarkPlan, "TEMP B-TREE") || strings.Contains(watermarkPlan, "SCAN usage_archive_event_refs") {
+			t.Fatalf("%s: deleteBatchWatermarkCheckQuery plan unexpected:\n%s", phase, watermarkPlan)
+		}
+
+		remainingPlan := archiveTestQueryPlan(t, ctx, db, deleteBatchRemainingCheckQuery, run.ID)
+		if !strings.Contains(remainingPlan, "idx_usage_archive_event_refs_run_deleted") {
+			t.Fatalf("%s: deleteBatchRemainingCheckQuery plan missing idx_usage_archive_event_refs_run_deleted:\n%s", phase, remainingPlan)
+		}
+		if strings.Contains(remainingPlan, "TEMP B-TREE") || strings.Contains(remainingPlan, "SCAN usage_archive_event_refs") {
+			t.Fatalf("%s: deleteBatchRemainingCheckQuery plan unexpected:\n%s", phase, remainingPlan)
+		}
+	}
+
+	assertMissingRawPlan := func(phase string) {
+		t.Helper()
+		missingRawPlan := archiveTestQueryPlan(t, ctx, db, deleteCoverageMissingRawQuery, run.ID)
+		if !strings.Contains(missingRawPlan, "idx_usage_archive_event_refs_run_deleted") {
+			t.Fatalf("%s: deleteCoverageMissingRawQuery plan missing idx_usage_archive_event_refs_run_deleted:\n%s", phase, missingRawPlan)
+		}
+		if strings.Contains(missingRawPlan, "TEMP B-TREE") || strings.Contains(missingRawPlan, "SCAN archived") {
+			t.Fatalf("%s: deleteCoverageMissingRawQuery plan unexpected:\n%s", phase, missingRawPlan)
+		}
+		if !strings.Contains(missingRawPlan, "INTEGER PRIMARY KEY") {
+			t.Fatalf("%s: deleteCoverageMissingRawQuery plan missing INTEGER PRIMARY KEY lookup on usage_events:\n%s", phase, missingRawPlan)
+		}
+	}
+
+	assertPerBatchPlans("before analyze (0% deleted)")
+	assertMissingRawPlan("before analyze (0% deleted)")
+
+	archiveTestExec(t, db, `analyze`)
+	assertPerBatchPlans("after analyze (0% deleted)")
+
+	if _, err := repo.BeginDelete(ctx, run.ID, 60_000); err != nil {
+		t.Fatalf("begin delete: %v", err)
+	}
+	if _, err := repo.DeleteBatch(ctx, run.ID, 1, 60_001); err != nil {
+		t.Fatalf("first delete batch: %v", err)
+	}
+	archiveTestExec(t, db, `analyze`)
+	assertPerBatchPlans("after analyze (partial delete)")
+
+	// Seed a prior completed run so sqlite_stat1 reflects realistic multi-run
+	// selectivity where undeleted refs for the active run are a subset of the table.
+	archiveTestExec(t, db, `insert into usage_archive_runs (
+		id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+		event_count, estimated_bytes, last_archived_event_id, archived_event_count,
+		last_deleted_event_id, deleted_event_count, created_at_ms, updated_at_ms, completed_at_ms
+	) values ('prior-completed-run', 'manual', ?, ?, ?, 1000, 100, 20, 1024, 100, 20, 100, 20, 1000, 1000, 1000)`,
+		SchemaVersion, FormatGzipJSONLV1, StatusCompleted)
+	archiveTestExec(t, db, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes,
+		compressed_bytes, content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+	) values ('prior-completed-run', 1, ?, 'prior-completed-run/segment-000001.jsonl.gz', 81, 100, 500, 900, 20, 1024, 512, 'sha', 'digest', 1000, 1000)`,
+		SegmentStatusVerified)
+	for i := int64(81); i <= 100; i++ {
+		hash := canonicalArchiveTestHash(fmt.Sprintf("prior-completed-%d", i))
+		archiveTestExec(t, db, `insert into usage_event_identity_ledger (
+			event_hash, raw_event_id, timestamp_ms, bucket_ms,
+			aggregate_schema_version, aggregate_structure_revision,
+			first_seen_at_ms, updated_at_ms
+		) values (?, null, 500, 0, ?, ?, 500, 1000)`,
+			hash, usageaggregate.SchemaVersion, usageaggregate.StructureRevision)
+		archiveTestExec(t, db, `insert into usage_archive_event_refs (
+			event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+		) values (?, 'prior-completed-run', 1, ?, 500, 1000, 1000)`, hash, i)
+	}
+	archiveTestExec(t, db, `analyze`)
+	assertPerBatchPlans("after analyze (multi-run)")
+	assertMissingRawPlan("after analyze (multi-run)")
+}
+
+func TestRepositoryDeleteBatchRejectsMidRunRawGapWithoutAdvancingPastGap(t *testing.T) {
+	t.Run("deleted raw row in next batch window", func(t *testing.T) {
+		db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "mid-run-raw-gap", archiveTestEvents(), 4_000)
+		ctx := context.Background()
+		if _, err := repo.BeginDelete(ctx, run.ID, 61_000); err != nil {
+			t.Fatalf("begin delete: %v", err)
+		}
+		first, err := repo.DeleteBatch(ctx, run.ID, 1, 61_001)
+		if err != nil {
+			t.Fatalf("first delete batch: %v", err)
+		}
+		if first.Deleted != 1 || first.Completed || first.Run.DeletedEventCount != 1 || first.Run.LastDeletedEventID != 1 {
+			t.Fatalf("first delete = %#v", first)
+		}
+
+		// Externally remove raw row id=2 while id=3 remains live.
+		archiveTestExec(t, db, `delete from usage_events where id = 2`)
+
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 61_002); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("batch 2 error = %v, want ErrCoverageIncomplete", err)
+		}
+
+		persisted, err := repo.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("reload run: %v", err)
+		}
+		if persisted.Status != StatusDeleting || persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 {
+			t.Fatalf("run after gap failure = status:%q deleted:%d last_id:%d, want deleting/1/1",
+				persisted.Status, persisted.DeletedEventCount, persisted.LastDeletedEventID)
+		}
+		var row3Present, totalRaw, deletedRefs int64
+		var ledger3RawID sql.NullInt64
+		if err := db.QueryRowContext(ctx, `select
+			(select count(*) from usage_events where id = 3),
+			(select count(*) from usage_events),
+			(select count(*) from usage_archive_event_refs where run_id = ? and raw_deleted_at_ms is not null),
+			(select raw_event_id from usage_event_identity_ledger where event_hash = ?)`,
+			run.ID, archiveTestEvents()[2].EventHash,
+		).Scan(&row3Present, &totalRaw, &deletedRefs, &ledger3RawID); err != nil {
+			t.Fatalf("inspect state after gap failure: %v", err)
+		}
+		if row3Present != 1 || totalRaw != 1 || deletedRefs != 1 || !ledger3RawID.Valid || ledger3RawID.Int64 != 3 {
+			t.Fatalf("post-gap state row3=%d totalRaw=%d deletedRefs=%d ledger3RawID=%v, want 1/1/1/3",
+				row3Present, totalRaw, deletedRefs, ledger3RawID)
+		}
+	})
+
+	t.Run("timestamp mismatch on raw row in next batch window", func(t *testing.T) {
+		db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "mid-run-raw-ts-mismatch", archiveTestEvents(), 4_000)
+		ctx := context.Background()
+		if _, err := repo.BeginDelete(ctx, run.ID, 61_100); err != nil {
+			t.Fatalf("begin delete: %v", err)
+		}
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 61_101); err != nil {
+			t.Fatalf("first delete batch: %v", err)
+		}
+
+		archiveTestExec(t, db, `update usage_events set timestamp_ms = timestamp_ms + 1 where id = 2`)
+
+		if _, err := repo.DeleteBatch(ctx, run.ID, 2, 61_102); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("batch 2 timestamp mismatch error = %v, want ErrCoverageIncomplete", err)
+		}
+
+		persisted, err := repo.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("reload run: %v", err)
+		}
+		var totalRaw, deletedRefs int64
+		if err := db.QueryRowContext(ctx, `select
+			(select count(*) from usage_events),
+			(select count(*) from usage_archive_event_refs where run_id = ? and raw_deleted_at_ms is not null)`,
+			run.ID,
+		).Scan(&totalRaw, &deletedRefs); err != nil {
+			t.Fatalf("inspect state after timestamp mismatch: %v", err)
+		}
+		if persisted.Status != StatusDeleting || persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 ||
+			totalRaw != 2 || deletedRefs != 1 {
+			t.Fatalf("post-mismatch state run=%+v totalRaw=%d deletedRefs=%d", persisted, totalRaw, deletedRefs)
+		}
+	})
+}
+
+func TestRepositoryBeginDeleteRejectsRawLossBeyondNextBatchWindow(t *testing.T) {
+	t.Run("resuming deleting run after crash", func(t *testing.T) {
+		db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "resume-deleting-later-raw-loss", archiveTestEvents(), 4_000)
+		ctx := context.Background()
+		if _, err := repo.BeginDelete(ctx, run.ID, 62_000); err != nil {
+			t.Fatalf("initial begin delete: %v", err)
+		}
+		first, err := repo.DeleteBatch(ctx, run.ID, 1, 62_001)
+		if err != nil || first.Deleted != 1 || first.Run.DeletedEventCount != 1 || first.Run.Status != StatusDeleting {
+			t.Fatalf("first delete batch = %#v err=%v", first, err)
+		}
+
+		// Remove raw row id=3, which is beyond batch 2's limit=1 window (id=2).
+		archiveTestExec(t, db, `delete from usage_events where id = 3`)
+
+		if _, err := repo.BeginDelete(ctx, run.ID, 62_002); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("resume BeginDelete error = %v, want ErrCoverageIncomplete", err)
+		}
+
+		persisted, err := repo.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("reload run: %v", err)
+		}
+		var row2Present int64
+		if err := db.QueryRowContext(ctx, `select count(*) from usage_events where id = 2`).Scan(&row2Present); err != nil {
+			t.Fatalf("count row 2: %v", err)
+		}
+		if persisted.Status != StatusDeleting || persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 || row2Present != 1 {
+			t.Fatalf("state after rejected resume run=%+v row2Present=%d", persisted, row2Present)
+		}
+	})
+
+	t.Run("resuming failed deleting run", func(t *testing.T) {
+		db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "resume-failed-later-raw-loss", archiveTestEvents(), 4_000)
+		ctx := context.Background()
+		if _, err := repo.BeginDelete(ctx, run.ID, 62_100); err != nil {
+			t.Fatalf("initial begin delete: %v", err)
+		}
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 62_101); err != nil {
+			t.Fatalf("first delete batch: %v", err)
+		}
+		failed, err := repo.RecordFailure(ctx, run.ID, StatusDeleting, errors.New("simulated restart"), 62_102)
+		if err != nil || failed.Status != StatusFailed || failed.ResumeStatus != StatusDeleting {
+			t.Fatalf("record failure = %#v err=%v", failed, err)
+		}
+
+		// Remove raw row id=3 beyond the next batch window.
+		archiveTestExec(t, db, `delete from usage_events where id = 3`)
+
+		if _, err := repo.BeginDelete(ctx, run.ID, 62_103); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("resume failed BeginDelete error = %v, want ErrCoverageIncomplete", err)
+		}
+
+		persisted, err := repo.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("reload run: %v", err)
+		}
+		_, locked, err := repo.MaintenanceLock(ctx)
+		if err != nil {
+			t.Fatalf("read maintenance lock: %v", err)
+		}
+		var row2Present int64
+		if err := db.QueryRowContext(ctx, `select count(*) from usage_events where id = 2`).Scan(&row2Present); err != nil {
+			t.Fatalf("count row 2: %v", err)
+		}
+		if persisted.Status != StatusFailed || persisted.ResumeStatus != StatusDeleting ||
+			persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 || locked || row2Present != 1 {
+			t.Fatalf("state after rejected failed resume run=%+v locked=%v row2Present=%d", persisted, locked, row2Present)
+		}
+	})
+
+	t.Run("starting verified run with missing raw row", func(t *testing.T) {
+		db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "start-verified-raw-loss", archiveTestEvents(), 4_000)
+		ctx := context.Background()
+		archiveTestExec(t, db, `delete from usage_events where id = 3`)
+
+		if _, err := repo.BeginDelete(ctx, run.ID, 62_200); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("BeginDelete on verified run with missing raw error = %v, want ErrCoverageIncomplete", err)
+		}
+		persisted, err := repo.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("reload run: %v", err)
+		}
+		_, locked, err := repo.MaintenanceLock(ctx)
+		if err != nil {
+			t.Fatalf("read maintenance lock: %v", err)
+		}
+		if persisted.Status != StatusVerified || locked {
+			t.Fatalf("run after rejected verified BeginDelete = status:%q locked:%v, want verified/false", persisted.Status, locked)
+		}
+	})
+}
+
+func TestRepositoryDeleteBatchRejectsWatermarkCorruption(t *testing.T) {
+	t.Run("already-passed ref reset to undeleted", func(t *testing.T) {
+		db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "watermark-corrupt-ref", archiveTestEvents(), 4_000)
+		ctx := context.Background()
+		if _, err := repo.BeginDelete(ctx, run.ID, 63_000); err != nil {
+			t.Fatalf("begin delete: %v", err)
+		}
+		first, err := repo.DeleteBatch(ctx, run.ID, 1, 63_001)
+		if err != nil || first.Run.LastDeletedEventID != 1 || first.Run.DeletedEventCount != 1 {
+			t.Fatalf("first delete batch = %#v err=%v", first, err)
+		}
+
+		// Corrupt ref below/at watermark by clearing raw_deleted_at_ms on raw_event_id=1.
+		archiveTestExec(t, db, `update usage_archive_event_refs set raw_deleted_at_ms = null where run_id = ? and raw_event_id = 1`, run.ID)
+
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 63_002); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("DeleteBatch with corrupted watermark ref error = %v, want ErrCoverageIncomplete", err)
+		}
+
+		persisted, err := repo.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("reload run: %v", err)
+		}
+		var remainingRaw int64
+		if err := db.QueryRowContext(ctx, `select count(*) from usage_events`).Scan(&remainingRaw); err != nil {
+			t.Fatalf("count remaining raw events: %v", err)
+		}
+		if persisted.Status != StatusDeleting || persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 || remainingRaw != 2 {
+			t.Fatalf("state after watermark rejection run=%+v remainingRaw=%d, want deleting/1/1/2", persisted, remainingRaw)
+		}
+	})
+
+	t.Run("watermark advanced ahead of live undeleted refs", func(t *testing.T) {
+		db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "watermark-corrupt-run", archiveTestEvents(), 4_000)
+		ctx := context.Background()
+		if _, err := repo.BeginDelete(ctx, run.ID, 63_100); err != nil {
+			t.Fatalf("begin delete: %v", err)
+		}
+		archiveTestExec(t, db, `update usage_archive_runs set last_deleted_event_id = 2 where id = ?`, run.ID)
+
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 63_101); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("DeleteBatch with watermark ahead of undeleted ref error = %v, want ErrCoverageIncomplete", err)
+		}
+		if _, err := repo.BeginDelete(ctx, run.ID, 63_102); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("BeginDelete with watermark ahead of undeleted ref error = %v, want ErrCoverageIncomplete", err)
+		}
+		var remainingRaw int64
+		if err := db.QueryRowContext(ctx, `select count(*) from usage_events`).Scan(&remainingRaw); err != nil {
+			t.Fatalf("count remaining raw events: %v", err)
+		}
+		if remainingRaw != 3 {
+			t.Fatalf("remaining raw events = %d, want 3", remainingRaw)
+		}
+	})
+}
+
+func TestRepositoryDeleteBatchRejectsStaleLedgerAndInvalidWindowRowsAtomically(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*testing.T, *sql.DB, Run)
+	}{
+		{
+			name: "stale aggregate_structure_revision on row in batch window",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `update usage_event_identity_ledger
+					set aggregate_structure_revision = 'stale-revision'
+					where event_hash = ?`, archiveTestEvents()[1].EventHash)
+			},
+		},
+		{
+			name: "stale aggregate_schema_version on row in batch window",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `update usage_event_identity_ledger
+					set aggregate_schema_version = 0
+					where event_hash = ?`, archiveTestEvents()[1].EventHash)
+			},
+		},
+		{
+			name: "missing ledger raw_event_id binding on row in batch window",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) {
+				archiveTestExec(t, db, `update usage_event_identity_ledger
+					set raw_event_id = null
+					where event_hash = ?`, archiveTestEvents()[1].EventHash)
+			},
+		},
+		{
+			name: "ref exceeding target_event_id in batch window",
+			mutate: func(t *testing.T, db *sql.DB, run Run) {
+				archiveTestExec(t, db, `update usage_archive_runs
+					set target_event_id = 1
+					where id = ?`, run.ID)
+			},
+		},
+		{
+			name: "ref at or after cutoff_timestamp_ms in batch window",
+			mutate: func(t *testing.T, db *sql.DB, run Run) {
+				archiveTestExec(t, db, `update usage_archive_runs
+					set cutoff_timestamp_ms = 2000
+					where id = ?`, run.ID)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "window-reject-"+fmt.Sprint(time.Now().UnixNano()), archiveTestEvents(), 4_000)
+			ctx := context.Background()
+			if _, err := repo.BeginDelete(ctx, run.ID, 64_000); err != nil {
+				t.Fatalf("begin delete: %v", err)
+			}
+			tc.mutate(t, db, run)
+
+			if _, err := repo.DeleteBatch(ctx, run.ID, 3, 64_001); !errors.Is(err, ErrCoverageIncomplete) {
+				t.Fatalf("DeleteBatch (%s) error = %v, want ErrCoverageIncomplete", tc.name, err)
+			}
+
+			persisted, err := repo.Run(ctx, run.ID)
+			if err != nil {
+				t.Fatalf("reload run: %v", err)
+			}
+			var rawCount, deletedRefCount int64
+			if err := db.QueryRowContext(ctx, `select
+				(select count(*) from usage_events),
+				(select count(*) from usage_archive_event_refs where run_id = ? and raw_deleted_at_ms is not null)`,
+				run.ID,
+			).Scan(&rawCount, &deletedRefCount); err != nil {
+				t.Fatalf("inspect state after rejected batch: %v", err)
+			}
+			if rawCount != 3 || deletedRefCount != 0 || persisted.DeletedEventCount != 0 || persisted.LastDeletedEventID != 0 {
+				t.Fatalf("rejected batch (%s) modified state: raw=%d deletedRefs=%d deletedCount=%d lastID=%d",
+					tc.name, rawCount, deletedRefCount, persisted.DeletedEventCount, persisted.LastDeletedEventID)
+			}
+		})
+	}
+}
+
+func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
+	const (
+		totalRows = 10_000
+		batchSize = 500
+		runID     = "scale-delete-10k"
+		baseTS    = int64(1_700_000_000_000)
+		nowMS     = int64(1_700_100_000_000)
+	)
+	db := openArchiveTestDB(t)
+	ctx := context.Background()
+	catchUpHourlyAggregate(t, ctx, db, nowMS-100)
+	catchUpDeleteReadiness(t, ctx, db, nowMS-50)
+
+	aggregateRevision := archiveTestString(t, db, `select structure_revision
+		from usage_hourly_aggregate_state where aggregate_name = ?`, usageaggregate.AggregateName)
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin scale fixture tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cutoffMS := baseTS + int64(totalRows+1)*1_000
+	if _, err := tx.ExecContext(ctx, `insert into usage_archive_runs (
+		id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+		event_count, estimated_bytes, last_archived_event_id, archived_event_count,
+		archived_uncompressed_bytes, archived_compressed_bytes, archive_digest,
+		manifest_file, manifest_sha256, created_at_ms, updated_at_ms, started_at_ms,
+		archived_at_ms, verified_at_ms
+	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, RunModeManual, SchemaVersion, FormatGzipJSONLV1, StatusVerified,
+		cutoffMS, totalRows, totalRows, totalRows*512, totalRows, totalRows,
+		totalRows*512, totalRows*256, "scale-digest", runID+"/manifest.json", "scale-manifest-sha",
+		nowMS-10, nowMS-10, nowMS-9, nowMS-8, nowMS-7,
+	); err != nil {
+		t.Fatalf("insert scale run: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes,
+		compressed_bytes, content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+	) values (?, 1, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'sha', 'digest', ?, ?)`,
+		runID, SegmentStatusVerified, runID+"/segment-000001.jsonl.gz",
+		totalRows, baseTS+1_000, baseTS+int64(totalRows)*1_000,
+		totalRows, totalRows*512, totalRows*256, nowMS-8, nowMS-7,
+	); err != nil {
+		t.Fatalf("insert scale segment: %v", err)
+	}
+
+	insertEvent, err := tx.PrepareContext(ctx, `insert into usage_events (
+		id, event_hash, timestamp_ms, timestamp, model, total_tokens, created_at_ms
+	) values (?, ?, ?, ?, 'gpt-test', 10, ?)`)
+	if err != nil {
+		t.Fatalf("prepare insertEvent: %v", err)
+	}
+	insertLedger, err := tx.PrepareContext(ctx, `insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms,
+		aggregate_schema_version, aggregate_structure_revision,
+		first_seen_at_ms, updated_at_ms
+	) values (?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatalf("prepare insertLedger: %v", err)
+	}
+	insertRef, err := tx.PrepareContext(ctx, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+	) values (?, ?, 1, ?, ?, ?, null)`)
+	if err != nil {
+		t.Fatalf("prepare insertRef: %v", err)
+	}
+	insertProjection, err := tx.PrepareContext(ctx, `insert into usage_monitoring_event_projection_v1 (
+		event_id, timestamp_ms, search_text, account_key, provider, executor_type,
+		model, requested_model, analytics_model, resolved_model, auth_index,
+		source, source_hash, api_key_hash, account_snapshot, auth_label_snapshot,
+		auth_file_snapshot, auth_provider_snapshot, auth_account_id_snapshot,
+		auth_project_id_snapshot, reasoning_effort, service_tier, failed,
+		input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_tokens,
+		cache_read_tokens, cache_creation_tokens, normalized_total_input_tokens,
+		total_tokens, header_quota_plan_type, header_error_kind, header_error_code,
+		header_trace_id, updated_at_ms
+	) values (?, ?, '', '', 'codex', '', 'gpt-test', '', 'gpt-test', '', '', '', '', '', '', '', '', '', '', '', '', '', 0, 5, 5, 0, 0, 0, 0, 0, 5, 10, '', '', '', '', ?)`)
+	if err != nil {
+		t.Fatalf("prepare insertProjection: %v", err)
+	}
+
+	for i := int64(1); i <= totalRows; i++ {
+		hash := fmt.Sprintf("%064x", i)
+		ts := baseTS + i*1_000
+		bucket := ts - (ts % 3_600_000)
+		if _, err := insertEvent.ExecContext(ctx, i, hash, ts, "2023-11-14T22:13:20Z", ts); err != nil {
+			t.Fatalf("insert event %d: %v", i, err)
+		}
+		if _, err := insertLedger.ExecContext(ctx, hash, i, ts, bucket, usageaggregate.SchemaVersion, aggregateRevision, ts, ts); err != nil {
+			t.Fatalf("insert ledger %d: %v", i, err)
+		}
+		if _, err := insertRef.ExecContext(ctx, hash, runID, i, ts, nowMS-8); err != nil {
+			t.Fatalf("insert ref %d: %v", i, err)
+		}
+		if _, err := insertProjection.ExecContext(ctx, i, ts, nowMS-5); err != nil {
+			t.Fatalf("insert projection %d: %v", i, err)
+		}
+	}
+	for _, stmt := range []*sql.Stmt{insertEvent, insertLedger, insertRef, insertProjection} {
+		if err := stmt.Close(); err != nil {
+			t.Fatalf("close prepared stmt: %v", err)
+		}
+	}
+
+	for _, stmt := range []string{
+		`update usage_hourly_aggregate_state set coverage_event_id = ? where aggregate_name = '` + usageaggregate.AggregateName + `'`,
+		`update usage_pricing_rollup_state set coverage_event_id = ? where rollup_name = '` + usagepricing.RollupName + `'`,
+		`update usage_monitoring_rollup_state set coverage_event_id = ?`,
+		`update usage_rollup_checkpoints set last_event_id = ? where name = '` + usagerollup.AccountHistoryCheckpointName + `'`,
+		`update usage_data_migrations set status = '` + datamigration.StatusCompleted + `', last_event_id = ?, target_event_id = ? where name = '` + datamigration.UsageCacheAccountingMigrationName + `'`,
+	} {
+		var args []any
+		if strings.Count(stmt, "?") == 2 {
+			args = []any{totalRows, totalRows}
+		} else {
+			args = []any{totalRows}
+		}
+		if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+			t.Fatalf("update coverage state (%s): %v", stmt, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit scale fixture tx: %v", err)
+	}
+
+	archiveTestExec(t, db, `analyze`)
+
+	repo := New(db)
+	start := time.Now()
+	if _, err := repo.BeginDelete(ctx, runID, nowMS); err != nil {
+		t.Fatalf("BeginDelete 10k: %v", err)
+	}
+	batches := 0
+	for {
+		batches++
+		res, err := repo.DeleteBatch(ctx, runID, batchSize, nowMS+int64(batches))
+		if err != nil {
+			t.Fatalf("DeleteBatch %d: %v", batches, err)
+		}
+		if res.Completed {
+			if res.Run.Status != StatusCompleted || res.Run.DeletedEventCount != totalRows || res.Run.LastDeletedEventID != totalRows {
+				t.Fatalf("completed scale run = %+v", res.Run)
+			}
+			break
+		}
+		if batches > totalRows/batchSize+2 {
+			t.Fatalf("scale delete exceeded expected batch count (%d)", batches)
+		}
+	}
+	elapsed := time.Since(start)
+	t.Logf("deleted %d rows in %d batches of %d in %v", totalRows, batches, batchSize, elapsed)
+	if batches != totalRows/batchSize {
+		t.Fatalf("batches = %d, want %d", batches, totalRows/batchSize)
+	}
+	var rawCount, deletedRefCount, detachedLedgerCount, dailyDeletedCount int64
+	if err := db.QueryRowContext(ctx, `select
+		(select count(*) from usage_events),
+		(select count(*) from usage_archive_event_refs where run_id = ? and raw_deleted_at_ms is not null),
+		(select count(*) from usage_event_identity_ledger where raw_event_id is null),
+		(select coalesce(sum(deleted_event_count), 0) from usage_archive_deleted_coverage_daily)`,
+		runID,
+	).Scan(&rawCount, &deletedRefCount, &detachedLedgerCount, &dailyDeletedCount); err != nil {
+		t.Fatalf("inspect completed 10k state: %v", err)
+	}
+	if rawCount != 0 || deletedRefCount != totalRows || detachedLedgerCount != totalRows || dailyDeletedCount != totalRows {
+		t.Fatalf("post-10k counts raw=%d deletedRefs=%d detachedLedger=%d daily=%d",
+			rawCount, deletedRefCount, detachedLedgerCount, dailyDeletedCount)
+	}
+	if _, locked, err := repo.MaintenanceLock(ctx); err != nil || locked {
+		t.Fatalf("maintenance lock after 10k completion: locked=%v err=%v, want false/nil", locked, err)
 	}
 }
