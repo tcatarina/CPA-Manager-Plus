@@ -881,6 +881,7 @@ func TestServerCompatUsageMaintenanceRequiresAdminKey(t *testing.T) {
 		{method: http.MethodGet, path: "/v0/management/usage/maintenance"},
 		{method: http.MethodGet, path: "/v0/management/usage/maintenance/unknown"},
 		{method: http.MethodGet, path: "/v0/management/usage/maintenance-legacy"},
+		{method: http.MethodPost, path: "/v0/management/usage/maintenance/repair-hourly-identity", body: `{}`},
 	} {
 		for _, key := range []string{"", "management-key"} {
 			response := testutil.Request(t, handler, test.method, test.path, test.body, key)
@@ -904,6 +905,159 @@ func TestServerCompatUsageMaintenanceRequiresAdminKey(t *testing.T) {
 		malformed := testutil.Request(t, handler, http.MethodGet, path, "", testutil.AdminKey)
 		testutil.RequireStatus(t, malformed, http.StatusNotFound)
 	}
+}
+
+func TestServerCompatUsageMaintenanceRepairHourlyIdentity(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	handler, db := newCompatHandler(t, cfg, nil)
+	ctx := context.Background()
+
+	const hourMS = int64(time.Hour / time.Millisecond)
+	bucketMS := time.Date(2026, 9, 2, 18, 0, 0, 0, time.UTC).UnixMilli()
+	sum := sha256.Sum256([]byte("compat-repair-1"))
+	inputTokens := int64(1000)
+	ev := usage.Event{
+		EventHash:                  hex.EncodeToString(sum[:]),
+		TimestampMS:                bucketMS + 1000,
+		Timestamp:                  time.UnixMilli(bucketMS + 1000).UTC().Format(time.RFC3339Nano),
+		Provider:                   "openai",
+		Model:                      "gpt-5.6-sol",
+		RequestedModel:             "gpt-5.6-sol",
+		ResolvedModel:              "gpt-5.6-sol",
+		ServiceTier:                "default",
+		InputTokens:                inputTokens,
+		OutputTokens:               500,
+		NormalizedTotalInputTokens: inputTokens,
+		TotalTokens:                1500,
+		CreatedAtMS:                bucketMS + 1001,
+	}
+	if _, err := db.InsertEvents(ctx, []usage.Event{ev}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+
+	// Before pricing rollup catches up, endpoint must fail closed with 409 not ready.
+	notReadyRR := testutil.Request(t, handler, http.MethodPost, "/v0/management/usage/maintenance/repair-hourly-identity", "", testutil.AdminKey)
+	testutil.RequireStatus(t, notReadyRR, http.StatusConflict)
+	if !strings.Contains(notReadyRR.Body.String(), `"code":"usage_hourly_identity_repair_not_ready"`) {
+		t.Fatalf("not ready body = %s", notReadyRR.Body.String())
+	}
+
+	for {
+		res, err := db.CatchUpUsageHourlyAggregate(ctx, 100, bucketMS+hourMS)
+		if err != nil {
+			t.Fatalf("catch up hourly aggregate: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	for {
+		res, err := db.CatchUpUsagePricing(ctx, 100, bucketMS+hourMS)
+		if err != nil {
+			t.Fatalf("catch up pricing rollup: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+
+	rawDB, err := sqliterepo.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `update usage_hourly_aggregate_v1
+		set model = 'gpt-5.6-sol-tw'
+		where bucket_ms = ?`, bucketMS); err != nil {
+		t.Fatalf("seed stale row: %v", err)
+	}
+
+	// Non-POST method must return 405.
+	methodRR := testutil.Request(t, handler, http.MethodGet, "/v0/management/usage/maintenance/repair-hourly-identity", "", testutil.AdminKey)
+	testutil.RequireStatus(t, methodRR, http.StatusMethodNotAllowed)
+
+	// Malformed / invalid bodies must return 400.
+	for _, badBody := range []string{
+		`{"unknown":true}`,
+		`{"from_ms":2000,"to_ms":1000}`,
+		`{"from_ms":-1}`,
+		`{"max_buckets":0}`,
+	} {
+		badRR := testutil.Request(t, handler, http.MethodPost, "/v0/management/usage/maintenance/repair-hourly-identity", badBody, testutil.AdminKey)
+		testutil.RequireStatus(t, badRR, http.StatusBadRequest)
+		if !strings.Contains(badRR.Body.String(), `"code":"usage_hourly_identity_repair_invalid_request"`) {
+			t.Fatalf("bad body %s response = %s", badBody, badRR.Body.String())
+		}
+	}
+
+	// Empty body defaults to dry_run: true and leaves DB untouched.
+	dryRR := testutil.Request(t, handler, http.MethodPost, "/v0/management/usage/maintenance/repair-hourly-identity", "", testutil.AdminKey)
+	testutil.RequireStatus(t, dryRR, http.StatusOK)
+	var dryRes usagesvc.HourlyIdentityRepairResult
+	testutil.DecodeJSON(t, dryRR, &dryRes)
+	if !dryRes.DryRun || dryRes.SourceMode != usageaggregate.RepairSourceModeRaw ||
+		dryRes.DriftedBuckets != 1 || dryRes.RepairedBuckets != 0 || len(dryRes.Buckets) != 1 ||
+		dryRes.Buckets[0].Status != usageaggregate.RepairBucketStatusWouldRepair {
+		t.Fatalf("default dry-run response = %+v", dryRes)
+	}
+
+	// Explicit dry_run: false repairs the bucket and restores snapshot coverage.
+	applyRR := testutil.Request(t, handler, http.MethodPost, "/v0/management/usage/maintenance/repair-hourly-identity", `{"dry_run":false}`, testutil.AdminKey)
+	testutil.RequireStatus(t, applyRR, http.StatusOK)
+	var applyRes usagesvc.HourlyIdentityRepairResult
+	testutil.DecodeJSON(t, applyRR, &applyRes)
+	if applyRes.DryRun || applyRes.DriftedBuckets != 1 || applyRes.RepairedBuckets != 1 ||
+		len(applyRes.Buckets) != 1 || applyRes.Buckets[0].Status != usageaggregate.RepairBucketStatusRepaired {
+		t.Fatalf("apply response = %+v", applyRes)
+	}
+
+	snap, err := db.LoadUsageHourlyPricingSnapshot(ctx,
+		store.UsageHourlyAggregateFilter{FromMS: bucketMS, ToMS: bucketMS + hourMS, IncludeFailed: true},
+		store.UsagePricingHourlyFilter{FromMS: bucketMS, ToMS: bucketMS + hourMS, IncludeFailed: true},
+	)
+	if err != nil || !snap.PricingAvailable {
+		t.Fatalf("snapshot after HTTP repair: snap=%+v err=%v", snap, err)
+	}
+
+	// Simulate archived raw deletion without retained projection -> HTTP 409 source_incomplete.
+	runID := strings.Repeat("e", 32)
+	if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_runs (
+		id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+		event_count, archived_event_count, deleted_event_count, created_at_ms, updated_at_ms
+	) values (?, 'manual', 1, 'gzip-jsonl-v1', 'completed', ?, 1, 1, 1, 1, 1, 1)`, runID, bucketMS+hourMS); err != nil {
+		t.Fatalf("seed archive run: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+		content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+	) values (?, 1, 'verified', 'seg.jsonl.gz', 1, 1, ?, ?, 1, 10, 5, 'sha', 'digest', 1, 1)`, runID, ev.TimestampMS, ev.TimestampMS); err != nil {
+		t.Fatalf("seed archive segment: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+	) values (?, ?, 1, 1, ?, 1, 1)`, ev.EventHash, runID, ev.TimestampMS); err != nil {
+		t.Fatalf("seed archive ref: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `delete from usage_events where id = 1`); err != nil {
+		t.Fatalf("delete raw event: %v", err)
+	}
+	incompleteRR := testutil.Request(t, handler, http.MethodPost, "/v0/management/usage/maintenance/repair-hourly-identity", `{"dry_run":false}`, testutil.AdminKey)
+	testutil.RequireStatus(t, incompleteRR, http.StatusConflict)
+	if !strings.Contains(incompleteRR.Body.String(), `"code":"usage_hourly_identity_repair_source_incomplete"`) {
+		t.Fatalf("incomplete source body = %s", incompleteRR.Body.String())
+	}
+
+	// Verify unknown/legacy maintenance routes still return 404 and POST /maintenance still returns 405.
+	for _, path := range []string{
+		"/v0/management/usage/maintenance/unknown",
+		"/v0/management/usage/maintenance-legacy",
+	} {
+		rr := testutil.Request(t, handler, http.MethodGet, path, "", testutil.AdminKey)
+		testutil.RequireStatus(t, rr, http.StatusNotFound)
+	}
+	postMaint := testutil.Request(t, handler, http.MethodPost, "/v0/management/usage/maintenance", "", testutil.AdminKey)
+	testutil.RequireStatus(t, postMaint, http.StatusMethodNotAllowed)
 }
 
 func TestServerCompatUsageArchiveCancelRequiresAdminAndReleasesRun(t *testing.T) {

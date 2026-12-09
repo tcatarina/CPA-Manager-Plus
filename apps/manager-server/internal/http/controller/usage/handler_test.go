@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -319,5 +320,136 @@ func TestImportAcceptsLegacyNoncanonicalEventHash(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), `"added":1`) {
 		t.Fatalf("expected imported event in response, got body = %s", recorder.Body.String())
+	}
+}
+
+func TestDecodeRepairHourlyIdentityRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		body           string
+		contentLength  int64
+		wantDryRun     bool
+		wantFromMS     int64
+		wantToMS       int64
+		wantMaxBuckets int
+		wantErr        bool
+		wantTooLarge   bool
+	}{
+		{name: "empty defaults to dry_run true", body: "", wantDryRun: true},
+		{name: "whitespace defaults to dry_run true", body: "  \n\t ", wantDryRun: true},
+		{name: "empty object defaults to dry_run true", body: `{}`, wantDryRun: true},
+		{name: "explicit dry_run false with bounds", body: `{"dry_run":false,"from_ms":1000,"to_ms":4600000,"max_buckets":25}`, wantDryRun: false, wantFromMS: 1000, wantToMS: 4600000, wantMaxBuckets: 25},
+		{name: "unknown field rejected", body: `{"dry_run":true,"extra":1}`, wantErr: true},
+		{name: "null body rejected", body: `null`, wantErr: true},
+		{name: "array body rejected", body: `[]`, wantErr: true},
+		{name: "trailing JSON rejected", body: `{}{}`, wantErr: true},
+		{name: "negative from_ms rejected", body: `{"from_ms":-1}`, wantErr: true},
+		{name: "zero to_ms rejected", body: `{"to_ms":0}`, wantErr: true},
+		{name: "from_ms equal to to_ms rejected", body: `{"from_ms":1000,"to_ms":1000}`, wantErr: true},
+		{name: "from_ms greater than to_ms rejected", body: `{"from_ms":2000,"to_ms":1000}`, wantErr: true},
+		{name: "zero max_buckets rejected", body: `{"max_buckets":0}`, wantErr: true},
+		{name: "negative max_buckets rejected", body: `{"max_buckets":-5}`, wantErr: true},
+		{name: "oversized content length rejected", body: `{}`, contentLength: maxUsageArchiveRequestBytes + 1, wantErr: true, wantTooLarge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, usageMaintenanceRepairHourlyIdentityPath, strings.NewReader(tc.body))
+			if tc.contentLength > 0 {
+				req.ContentLength = tc.contentLength
+			}
+			rec := httptest.NewRecorder()
+			got, err := decodeRepairHourlyIdentityRequest(rec, req)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got options=%+v", got)
+				}
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) != tc.wantTooLarge {
+					t.Fatalf("MaxBytesError=%t want %t; err=%v", errors.As(err, &maxBytesErr), tc.wantTooLarge, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.DryRun != tc.wantDryRun || got.FromMS != tc.wantFromMS || got.ToMS != tc.wantToMS || got.MaxBuckets != tc.wantMaxBuckets {
+				t.Fatalf("got %+v, want dryRun=%t from=%d to=%d max=%d", got, tc.wantDryRun, tc.wantFromMS, tc.wantToMS, tc.wantMaxBuckets)
+			}
+		})
+	}
+}
+
+func TestWriteHourlyIdentityRepairErrorSanitizesAndMapsStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "invalid request",
+			err:        fmt.Errorf("%w: secret internal detail", usagesvc.ErrHourlyIdentityRepairInvalidRequest),
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "usage_hourly_identity_repair_invalid_request",
+		},
+		{
+			name:       "source incomplete",
+			err:        fmt.Errorf("%w: /private/path/usage.sqlite", usagesvc.ErrHourlyIdentityRepairSourceIncomplete),
+			wantStatus: http.StatusConflict,
+			wantCode:   "usage_hourly_identity_repair_source_incomplete",
+		},
+		{
+			name:       "not ready",
+			err:        fmt.Errorf("%w: internal state detail", usagesvc.ErrHourlyIdentityRepairNotReady),
+			wantStatus: http.StatusConflict,
+			wantCode:   "usage_hourly_identity_repair_not_ready",
+		},
+		{
+			name:       "maintenance locked",
+			err:        fmt.Errorf("%w: run abc", usagesvc.ErrHourlyIdentityRepairMaintenanceLocked),
+			wantStatus: http.StatusConflict,
+			wantCode:   "usage_hourly_identity_repair_maintenance_locked",
+		},
+		{
+			name:       "archive locked",
+			err:        usagesvc.ErrArchiveMaintenanceLocked,
+			wantStatus: http.StatusConflict,
+			wantCode:   "usage_hourly_identity_repair_maintenance_locked",
+		},
+		{
+			name:       "unexpected internal error",
+			err:        errors.New("sqlite internal /secret/path"),
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "usage_hourly_identity_repair_failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeHourlyIdentityRepairError(rec, tc.err)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, `"code":"`+tc.wantCode+`"`) {
+				t.Fatalf("body = %s, want code %s", body, tc.wantCode)
+			}
+			for _, leaked := range []string{"secret", "/private/path"} {
+				if strings.Contains(body, leaked) {
+					t.Fatalf("response leaked %q: %s", leaked, body)
+				}
+			}
+		})
+	}
+}
+
+func TestHandleRepairHourlyIdentityRejectsNonPostMethods(t *testing.T) {
+	st := testutil.NewStore(t, testutil.NewConfig(t))
+	handler := &Handler{App: &app.Context{UsageService: usagesvc.New(st)}}
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodHead} {
+		req := httptest.NewRequest(method, usageMaintenanceRepairHourlyIdentityPath, nil)
+		rec := httptest.NewRecorder()
+		handler.handleRepairHourlyIdentity(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s status = %d, want 405", method, rec.Code)
+		}
 	}
 }
