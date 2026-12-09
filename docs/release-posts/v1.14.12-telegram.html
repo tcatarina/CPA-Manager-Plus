@@ -1,0 +1,21 @@
+<b>CPA Manager Plus v1.14.12</b>
+
+1.x 稳定维护版本，重点强化大体积用量库性能与稳定性，不包含 v2 架构变更。
+
+<b>本次更新</b>
+• <b>大体积用量库性能大幅提升</b>：24 小时监控摘要与活跃天数下沉至数据库聚合（#1312）；归档分批清理改为索引驱动，大幅缩短大库清理与写锁耗时（#1318）。
+• <b>模型价格更新与归档兼容优化</b>：减少价格同步时的写锁阻塞（#1310）；修改或同步未用过历史用量的模型价格时直接原地推进，不再触发全量重算或被归档锁定拦截（#1320）。
+• <b>定价覆盖降级与定向修复</b>：费用覆盖不完整时核心监控与用量分析保持可用并清晰提示原因，不再报 500（#1311）；新增按小时定向修复工具 <code>repair-usage-hourly-identity</code>（默认演练模式，#1319）。
+• <b>统计归因与归档校验修复</b>：修复单 API Key 跨提供商路由时的 Top 模型误归因（#1303）；修复缓存迁移后的部分归档校验失败与维护锁残留（#1302）。
+• <b>配置安全与视觉刷新</b>：远程管理密钥输入框默认锁定，防止浏览器自动填充静默覆盖（#1278）；同步刷新 1.x 全套品牌图标与 Favicon（#1308）。
+
+<b>升级说明</b>
+沿用 1.x 更新方式直接升级并重启即可，无需迁移数据库或调整配置；建议升级前做好备份。v2 Beta 继续保持独立发布通道。
+
+<b>社区问题反馈与优化线索</b>
+感谢 <a href="https://github.com/arkthinker">@arkthinker</a>、<a href="https://github.com/HuiCheng">@HuiCheng</a>、<a href="https://github.com/YiHui-Liu">@YiHui-Liu</a>、<a href="https://github.com/junxin367">@junxin367</a>、<a href="https://github.com/shiyebushihua">@shiyebushihua</a>、<a href="https://github.com/caoshuisi">@caoshuisi</a>、<a href="https://github.com/Janenesome">@Janenesome</a>、<a href="https://github.com/piqiuni">@piqiuni</a> 提供的真实场景诊断与优化线索。
+
+<b>致谢</b>
+感谢 <a href="https://github.com/lanslot4n93r">@lanslot4n93r</a> 贡献远程管理密钥防浏览器自动填充保护（#1278）。
+
+<a href="https://github.com/cpamp-hq/cpamp/releases/tag/v1.14.12">GitHub Release</a> · <a href="https://cpamp-docs.seakee.dev/">文档</a> · <a href="https://github.com/cpamp-hq/cpamp/compare/v1.14.11...v1.14.12">完整变更</a>
