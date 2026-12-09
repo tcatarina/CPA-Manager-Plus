@@ -42,6 +42,7 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.coverage_warning_drilldown': 'drilldown {{deleted}}',
     'monitoring.coverage_warning_auxiliary': 'auxiliary {{deleted}}',
     'monitoring.coverage_warning_dismiss': '我知道了，不再显示',
+    'monitoring.pricing_degraded_diagnostic': 'Diagnostics: {{summary}}',
   };
   let value = translations[key] ?? key;
   Object.entries(options ?? {}).forEach(([name, replacement]) => {
@@ -269,6 +270,139 @@ describe('UsageCoverageWarning', () => {
     expect(storage.getItem(customKey)).toBe('true');
     expect(storage.getItem(USAGE_COVERAGE_WARNING_DISMISSED_KEY)).toBeNull();
     expect(renderer.toJSON()).toBeNull();
+  });
+
+  it('renders a non-dismissible pricing degradation warning even when raw events are intact or dismissed', () => {
+    storage.setItem(USAGE_COVERAGE_WARNING_DISMISSED_KEY, 'true');
+
+    const html = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'mixed',
+          raw_complete: true,
+          core_aggregate_used: true,
+          raw_event_count: 10,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          fidelity_limitations: ['pricing_metrics_unavailable'],
+          pricing_unavailable: true,
+          pricing_degraded_reason: 'model_identity_mismatch',
+          pricing_degraded_detail: 'core_models=[gpt-5.6-sol-tw] pricing_models=[gpt-5.6-sol]',
+          pricing_affected_from_ms: Date.UTC(2026, 6, 2, 1, 0, 0),
+          pricing_affected_to_ms: Date.UTC(2026, 6, 2, 2, 0, 0),
+          pricing_affected_models: ['gpt-5.6-sol', 'gpt-5.6-sol-tw'],
+        }}
+      />
+    );
+
+    expect(html).toContain('data-pricing-degraded="true"');
+    expect(html).toContain('monitoring.pricing_degraded_title');
+    expect(html).toContain('monitoring.pricing_degraded_body');
+    expect(html).toContain('Diagnostics:');
+    expect(html).toContain('2026-07-02T01:00Z..2026-07-02T02:00Z');
+    expect(html).toContain('gpt-5.6-sol, gpt-5.6-sol-tw');
+    expect(html).not.toContain('<button');
+  });
+
+  it('renders comparison degradation notice when only comparison pricing fails', () => {
+    const html = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'mixed',
+          raw_complete: true,
+          core_aggregate_used: true,
+          raw_event_count: 5,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          comparison_raw_event_count: 5,
+          comparison_raw_deleted_event_count: 0,
+          fidelity_limitations: ['comparison_pricing_unavailable'],
+          comparison_pricing_unavailable: true,
+          comparison_degraded_reason: 'model_identity_mismatch',
+          comparison_degraded_detail: 'core_models=[gpt-5.6-sol-tw] pricing_models=[gpt-5.6-sol]',
+        }}
+      />
+    );
+
+    expect(html).toContain('data-comparison-degraded="true"');
+    expect(html).toContain('monitoring.comparison_degraded_title');
+    expect(html).toContain('monitoring.comparison_degraded_body');
+    expect(html).toContain('Diagnostics:');
+    expect(html).toContain('core_models=[gpt-5.6-sol-tw] pricing_models=[gpt-5.6-sol]');
+    expect(html).not.toContain('monitoring.pricing_degraded_title');
+  });
+
+  it('suppresses comparison degradation copy when both primary and comparison pricing fail', () => {
+    const html = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'mixed',
+          raw_complete: true,
+          core_aggregate_used: true,
+          raw_event_count: 10,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          comparison_raw_event_count: 10,
+          comparison_raw_deleted_event_count: 0,
+          fidelity_limitations: ['pricing_metrics_unavailable', 'comparison_pricing_unavailable'],
+          pricing_unavailable: true,
+          pricing_degraded_reason: 'model_identity_mismatch',
+          pricing_degraded_detail: 'primary_mismatch_detail',
+          comparison_pricing_unavailable: true,
+          comparison_degraded_reason: 'coverage_mismatch',
+          comparison_degraded_detail: 'comparison_mismatch_detail',
+        }}
+      />
+    );
+
+    expect(html).toContain('data-pricing-degraded="true"');
+    expect(html).toContain('data-comparison-degraded="true"');
+    expect(html).toContain('monitoring.pricing_degraded_title');
+    expect(html).toContain('monitoring.pricing_degraded_body');
+    expect(html).toContain('primary_mismatch_detail');
+    expect(html).not.toContain('monitoring.comparison_degraded_title');
+    expect(html).not.toContain('monitoring.comparison_degraded_body');
+    expect(html).not.toContain('comparison_mismatch_detail');
+  });
+
+  it('ignores non-finite or overflow diagnostic timestamps and truncates excessive diagnostic detail', () => {
+    const longDetail = `detail:${'x'.repeat(240)}`;
+    const html = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'mixed',
+          raw_complete: true,
+          core_aggregate_used: true,
+          raw_event_count: 10,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          fidelity_limitations: ['pricing_metrics_unavailable'],
+          pricing_unavailable: true,
+          pricing_degraded_reason: 'metric_totals_mismatch',
+          pricing_degraded_detail: longDetail,
+          pricing_affected_from_ms: Number.NaN,
+          pricing_affected_to_ms: 1e20,
+        }}
+      />
+    );
+
+    expect(html).toContain('data-pricing-degraded="true"');
+    expect(html).toContain('Diagnostics:');
+    expect(html).toContain('…');
+    expect(html).not.toContain('x'.repeat(200));
+    expect(html).not.toContain('NaN');
   });
 });
 

@@ -4,7 +4,7 @@ import { IconChevronDown, IconChevronUp, IconCopy, IconInfo, IconKey } from '@/c
 import type { MonitoringApiKeyRow } from '@/features/monitoring/hooks/useMonitoringData';
 import { useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
-import { formatCompactNumber, formatUsd } from '@/utils/usage';
+import { formatCompactNumber, formatUsd, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
 import { AccountModelUsageTable, AccountTokenMetricGrid } from './AccountOverviewCard';
 import { MonitoringPanel } from './MonitoringPanel';
 import { PaginationControls } from './MonitoringShared';
@@ -32,6 +32,7 @@ type ApiKeySummaryPanelProps = {
   pagination: ApiKeyPaginationState;
   expandedApiKeys: Record<string, boolean>;
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   locale: string;
   pageSize: number;
   pageSizeOptions: readonly number[];
@@ -85,7 +86,8 @@ const buildApiKeySummaryMetrics = (
   row: MonitoringApiKeyRow,
   hasPrices: boolean,
   locale: string,
-  t: TFunction
+  t: TFunction,
+  pricingUnavailable = false
 ): AccountSummaryMetric[] => [
   {
     key: 'total-calls',
@@ -151,7 +153,12 @@ const buildApiKeySummaryMetrics = (
     key: 'estimated-cost',
     label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
     fullLabel: t('monitoring.estimated_cost'),
-    value: hasPrices ? formatUsd(row.totalCost) : '--',
+    value: pricingUnavailable
+      ? UNAVAILABLE_COST_DISPLAY
+      : hasPrices
+        ? formatUsd(row.totalCost)
+        : '--',
+    valueTitle: pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined,
   },
   {
     key: 'latest-request-time',
@@ -225,21 +232,35 @@ function ApiKeySummaryPrimary({
 function ApiKeyExpandedDetails({
   row,
   hasPrices,
+  pricingUnavailable = false,
   locale,
   t,
 }: {
   row: MonitoringApiKeyRow;
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   locale: string;
   t: TFunction;
 }) {
-  const summaryMetrics = buildApiKeySummaryMetrics(row, hasPrices, locale, t);
+  const summaryMetrics = buildApiKeySummaryMetrics(
+    row,
+    hasPrices,
+    locale,
+    t,
+    pricingUnavailable
+  );
 
   return (
     <div className={styles.apiKeyExpandedDetails}>
       <div className={styles.accountStructureModelPanel}>
         <AccountTokenMetricGrid metrics={summaryMetrics} t={t} variant="table" />
-        <AccountModelUsageTable row={row} hasPrices={hasPrices} locale={locale} t={t} />
+        <AccountModelUsageTable
+          row={row}
+          hasPrices={hasPrices}
+          pricingUnavailable={pricingUnavailable}
+          locale={locale}
+          t={t}
+        />
       </div>
     </div>
   );
@@ -262,6 +283,7 @@ export function ApiKeySummaryPanel({
   pagination,
   expandedApiKeys,
   hasPrices,
+  pricingUnavailable = false,
   locale,
   pageSize,
   pageSizeOptions,
@@ -301,7 +323,13 @@ export function ApiKeySummaryPanel({
           <tbody>
             {pagination.pageItems.map((row) => {
               const isExpanded = Boolean(expandedApiKeys[row.id]);
-              const keyMetrics = buildApiKeySummaryMetrics(row, hasPrices, locale, t);
+              const keyMetrics = buildApiKeySummaryMetrics(
+                row,
+                hasPrices,
+                locale,
+                t,
+                pricingUnavailable
+              );
               const keyMetricByKey = new Map(keyMetrics.map((metric) => [metric.key, metric]));
               const rowClassName = [
                 styles.apiKeySummaryRow,
@@ -330,7 +358,9 @@ export function ApiKeySummaryPanel({
                       {keyMetricByKey.get('failure-calls')?.value ?? '--'}
                     </td>
                     <td>{keyMetricByKey.get('total-tokens')?.value ?? '--'}</td>
-                    <td>{keyMetricByKey.get('estimated-cost')?.value ?? '--'}</td>
+                    <td title={keyMetricByKey.get('estimated-cost')?.valueTitle}>
+                      {keyMetricByKey.get('estimated-cost')?.value ?? '--'}
+                    </td>
                     <td>{keyMetricByKey.get('latest-request-time')?.value ?? '--'}</td>
                   </tr>
                   {isExpanded ? (
@@ -339,6 +369,7 @@ export function ApiKeySummaryPanel({
                         <ApiKeyExpandedDetails
                           row={row}
                           hasPrices={hasPrices}
+                          pricingUnavailable={pricingUnavailable}
                           locale={locale}
                           t={t}
                         />

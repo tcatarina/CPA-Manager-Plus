@@ -23,7 +23,7 @@ import type {
   MonitoringAccountModelSpendRow,
   MonitoringAccountRow,
 } from '@/features/monitoring/hooks/useMonitoringData';
-import { formatCompactNumber, formatUsd } from '@/utils/usage';
+import { formatCompactNumber, formatUsd, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
 import type { StatusBarData } from '@/utils/recentRequests';
 import { getPlanPresentation } from '@/utils/plans';
 import { MonitoringHealthStatusBar } from './MonitoringHealthStatusBar';
@@ -477,6 +477,7 @@ export function AccountTokenMetricGrid({
                 className={[styles.tokenStructureRowValue, metric.valueClassName]
                   .filter(Boolean)
                   .join(' ')}
+                title={metric.valueTitle}
               >
                 {metric.value}
               </strong>
@@ -513,6 +514,7 @@ export function AccountTokenMetricGrid({
               className={[styles.accountOverviewMetricValue, metric.valueClassName]
                 .filter(Boolean)
                 .join(' ')}
+              title={metric.valueTitle}
             >
               {metric.value}
             </strong>
@@ -526,6 +528,7 @@ export function AccountTokenMetricGrid({
 function AccountHealthStatusPanel({
   row,
   hasPrices,
+  pricingUnavailable = false,
   locale,
   t,
   statusData,
@@ -533,12 +536,20 @@ function AccountHealthStatusPanel({
 }: {
   row: MonitoringAccountRow;
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   locale: string;
   t: TFunction;
   statusData: StatusBarData;
   scopeText: string;
 }) {
-  const healthMetrics = [
+  const healthMetrics: Array<{
+    key: string;
+    label: string;
+    fullLabel: string;
+    value: string;
+    valueTitle?: string;
+    className?: string;
+  }> = [
     {
       key: 'total-calls',
       label: shortLabel(t, 'monitoring.total_calls_short', 'monitoring.total_calls'),
@@ -563,7 +574,12 @@ function AccountHealthStatusPanel({
       key: 'estimated-cost',
       label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
       fullLabel: t('monitoring.estimated_cost'),
-      value: hasPrices ? formatUsd(row.totalCost) : '--',
+      value: pricingUnavailable
+        ? UNAVAILABLE_COST_DISPLAY
+        : hasPrices
+          ? formatUsd(row.totalCost)
+          : '--',
+      valueTitle: pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined,
       className: styles.primaryText,
     },
     {
@@ -594,7 +610,9 @@ function AccountHealthStatusPanel({
         {healthMetrics.map((metric) => (
           <div key={metric.key} className={styles.healthMetricItem}>
             <span title={metric.fullLabel}>{metric.label}</span>
-            <strong className={metric.className}>{metric.value}</strong>
+            <strong className={metric.className} title={metric.valueTitle}>
+              {metric.value}
+            </strong>
           </div>
         ))}
       </div>
@@ -607,20 +625,30 @@ function AccountHealthStatusPanel({
 function AccountModelUsageList({
   row,
   hasPrices,
+  pricingUnavailable = false,
   locale,
   t,
   limit = 2,
 }: {
   row: { id: string; models: MonitoringAccountModelSpendRow[] };
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   locale: string;
   t: TFunction;
   limit?: number;
 }) {
   const [showAll, setShowAll] = useState(false);
   const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
-  const hasExtraModels = row.models.length > limit;
-  const visibleModels = showAll ? row.models : row.models.slice(0, limit);
+  const orderedModels = pricingUnavailable
+    ? [...row.models].sort(
+        (left, right) =>
+          right.totalCalls - left.totalCalls ||
+          right.totalTokens - left.totalTokens ||
+          left.model.localeCompare(right.model)
+      )
+    : row.models;
+  const hasExtraModels = orderedModels.length > limit;
+  const visibleModels = showAll ? orderedModels : orderedModels.slice(0, limit);
   const toggleModel = (key: string) =>
     setExpandedModels((previous) => ({ ...previous, [key]: !previous[key] }));
 
@@ -677,9 +705,20 @@ function AccountModelUsageList({
                       <small>{t('monitoring.account_overview_model_total_tokens_short')}</small>
                       <strong>{formatCompactNumber(model.totalTokens)}</strong>
                     </span>
-                    <span className={styles.accountModelStat}>
+                    <span
+                      className={styles.accountModelStat}
+                      title={
+                        pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined
+                      }
+                    >
                       <small>{t('monitoring.account_overview_model_total_cost_short')}</small>
-                      <strong>{hasPrices ? formatUsd(model.totalCost) : '--'}</strong>
+                      <strong>
+                        {pricingUnavailable
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : hasPrices
+                            ? formatUsd(model.totalCost)
+                            : '--'}
+                      </strong>
                     </span>
                     <span className={styles.accountModelChevron} aria-hidden="true">
                       {isModelExpanded ? (
@@ -738,20 +777,30 @@ function AccountModelUsageList({
 export function AccountModelUsageTable({
   row,
   hasPrices,
+  pricingUnavailable = false,
   locale,
   t,
   limit = 2,
 }: {
   row: { id: string; models: MonitoringAccountModelSpendRow[] };
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   locale: string;
   t: TFunction;
   limit?: number;
 }) {
   const [showAll, setShowAll] = useState(false);
-  const hasExtraModels = row.models.length > limit;
-  const visibleModels = showAll ? row.models : row.models.slice(0, limit);
-  const modelCountForTitle = Math.min(limit, row.models.length || limit);
+  const orderedModels = pricingUnavailable
+    ? [...row.models].sort(
+        (left, right) =>
+          right.totalCalls - left.totalCalls ||
+          right.totalTokens - left.totalTokens ||
+          left.model.localeCompare(right.model)
+      )
+    : row.models;
+  const hasExtraModels = orderedModels.length > limit;
+  const visibleModels = showAll ? orderedModels : orderedModels.slice(0, limit);
+  const modelCountForTitle = Math.min(limit, orderedModels.length || limit);
   const latestRequestLabel = shortLabel(
     t,
     'monitoring.latest_request_time_short',
@@ -817,7 +866,17 @@ export function AccountModelUsageTable({
                     </span>
                   </td>
                   <td>{formatCompactNumber(model.totalTokens)}</td>
-                  <td>{hasPrices ? formatUsd(model.totalCost) : '--'}</td>
+                  <td
+                    title={
+                      pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined
+                    }
+                  >
+                    {pricingUnavailable
+                      ? UNAVAILABLE_COST_DISPLAY
+                      : hasPrices
+                        ? formatUsd(model.totalCost)
+                        : '--'}
+                  </td>
                   <td>{new Date(model.lastSeenAt).toLocaleString(locale)}</td>
                 </tr>
               );
@@ -834,6 +893,7 @@ export function AccountModelUsageTable({
 export function AccountExpandedDetails({
   row,
   hasPrices,
+  pricingUnavailable = false,
   locale,
   t,
   summaryMetrics,
@@ -843,6 +903,7 @@ export function AccountExpandedDetails({
 }: {
   row: MonitoringAccountRow;
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   locale: string;
   t: TFunction;
   summaryMetrics: AccountSummaryMetric[];
@@ -863,7 +924,13 @@ export function AccountExpandedDetails({
         />
         <div className={styles.accountStructureModelPanel}>
           <AccountTokenMetricGrid metrics={tokenMetrics} t={t} variant="table" />
-          <AccountModelUsageTable row={row} hasPrices={hasPrices} locale={locale} t={t} />
+          <AccountModelUsageTable
+            row={row}
+            hasPrices={hasPrices}
+            pricingUnavailable={pricingUnavailable}
+            locale={locale}
+            t={t}
+          />
         </div>
       </div>
     );
@@ -877,7 +944,13 @@ export function AccountExpandedDetails({
         t={t}
         onRefreshQuota={onRefreshQuota}
       />
-      <AccountModelUsageList row={row} hasPrices={hasPrices} locale={locale} t={t} />
+      <AccountModelUsageList
+        row={row}
+        hasPrices={hasPrices}
+        pricingUnavailable={pricingUnavailable}
+        locale={locale}
+        t={t}
+      />
     </div>
   );
 }
@@ -886,6 +959,7 @@ export function AccountOverviewCard({
   row,
   authState,
   hasPrices,
+  pricingUnavailable = false,
   locale,
   t,
   accountDisplayMode,
@@ -901,6 +975,7 @@ export function AccountOverviewCard({
   row: MonitoringAccountRow;
   authState: MonitoringAccountAuthState;
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   locale: string;
   t: TFunction;
   accountDisplayMode: AccountDisplayMode;
@@ -913,7 +988,13 @@ export function AccountOverviewCard({
   onFocus: () => void;
   onRefreshQuota: () => void;
 }) {
-  const summaryMetrics = buildAccountSummaryMetrics(row, hasPrices, locale, t);
+  const summaryMetrics = buildAccountSummaryMetrics(
+    row,
+    hasPrices,
+    locale,
+    t,
+    pricingUnavailable
+  );
   const cardMetrics = sortAccountOverviewCardMetrics(summaryMetrics);
   const statusTone = getAccountStatusTone(authState);
   const accountDisplay = resolveAccountDisplayText(row, accountDisplayMode);
@@ -977,6 +1058,7 @@ export function AccountOverviewCard({
       <AccountHealthStatusPanel
         row={row}
         hasPrices={hasPrices}
+        pricingUnavailable={pricingUnavailable}
         locale={locale}
         t={t}
         statusData={statusData}
@@ -989,6 +1071,7 @@ export function AccountOverviewCard({
         <AccountExpandedDetails
           row={row}
           hasPrices={hasPrices}
+          pricingUnavailable={pricingUnavailable}
           locale={locale}
           t={t}
           summaryMetrics={summaryMetrics}

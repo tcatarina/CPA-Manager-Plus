@@ -59,6 +59,14 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "repair-usage-hourly-identity":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := derivedmaintenance.RunRepairHourlyIdentity(ctx, os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				log.Printf("repair usage hourly identity: %v", err)
+				os.Exit(1)
+			}
+			return
 		case "compact-usage":
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()

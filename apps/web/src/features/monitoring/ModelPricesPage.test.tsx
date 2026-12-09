@@ -20,6 +20,7 @@ vi.mock('react-i18next', async (importOriginal) => {
         if (key === 'model_prices.pending_sync_badge') return '待同步';
         if (key === 'model_prices.filter_missing') return '缺价格';
         if (key === 'model_prices.filter_all') return '全部';
+        if (key.startsWith('usage_service_errors.')) return key;
         return options?.defaultValue || key;
       },
     }),
@@ -326,6 +327,80 @@ describe('ModelPricesPage Attention UI', () => {
     expect(mockAttentionState.acknowledgeSnapshot).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      Object.assign(new Error('raw backend structure lock error'), {
+        name: 'UsageServiceApiError',
+        status: 409,
+        code: 'model_price_structure_locked_by_usage_archive',
+      }),
+      'model_prices.structure_locked_by_usage_archive',
+    ],
+    [
+      {
+        response: {
+          status: 409,
+          data: {
+            code: 'model_price_structure_locked_by_usage_archive',
+            error: 'structure locked',
+          },
+        },
+      },
+      'model_prices.structure_locked_by_usage_archive',
+    ],
+    [
+      Object.assign(new Error('Unauthorized'), {
+        name: 'UsageServiceApiError',
+        status: 401,
+        code: 'invalid_admin_key',
+      }),
+      'usage_service_errors.invalid_admin_key',
+    ],
+    [
+      Object.assign(new Error('Upstream gateway timeout'), {
+        name: 'UsageServiceApiError',
+        status: 502,
+        code: 'request_failed',
+      }),
+      'usage_stats.model_price_sync_failed: Upstream gateway timeout',
+    ],
+    [
+      Object.assign(new Error('pricing catalog upstream 503'), {
+        name: 'UsageServiceApiError',
+        status: 502,
+        code: 'model_price_sync_failed',
+      }),
+      'usage_stats.model_price_sync_failed: pricing catalog upstream 503',
+    ],
+    [
+      new Error('model_price_sync_requires_usage_service'),
+      'usage_stats.model_price_sync_failed: usage_stats.model_price_sync_requires_usage_service',
+    ],
+    [new Error('Sync failed'), 'usage_stats.model_price_sync_failed: Sync failed'],
+  ])(
+    'maps syncModelPrices errors with the same structured handling as savePrices: %#',
+    async (error, expectedNotification) => {
+      mockSyncModelPrices.mockRejectedValueOnce(error);
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter initialEntries={['/model-prices']}>
+            <ModelPricesPage />
+          </MemoryRouter>
+        );
+      });
+
+      const syncButton = renderer.root.findByProps({ 'data-testid': 'sync-prices-button' });
+      await act(async () => {
+        syncButton.props.onClick();
+      });
+
+      expect(showNotification).toHaveBeenCalledWith(expectedNotification, 'error');
+      expect(mockAttentionState.acknowledgeSnapshot).not.toHaveBeenCalled();
+    }
+  );
+
   it('triggers attention.check({ force: true }) after saving manual model price', async () => {
     let renderer: ReactTestRenderer;
     await act(async () => {
@@ -369,6 +444,22 @@ describe('ModelPricesPage Attention UI', () => {
         code: 'model_price_structure_locked_by_usage_archive',
       }),
       'model_prices.structure_locked_by_usage_archive',
+    ],
+    [
+      Object.assign(new Error('Unauthorized'), {
+        name: 'UsageServiceApiError',
+        status: 401,
+        code: 'invalid_admin_key',
+      }),
+      'usage_service_errors.invalid_admin_key',
+    ],
+    [
+      Object.assign(new Error('Internal Server Error'), {
+        name: 'UsageServiceApiError',
+        status: 500,
+        code: 'request_failed',
+      }),
+      'model_prices.save_failed',
     ],
     [new Error('Network Error'), 'model_prices.save_failed'],
     [new Error('model_price_api_unavailable'), 'model_prices.save_unavailable'],

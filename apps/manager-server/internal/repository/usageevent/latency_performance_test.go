@@ -193,12 +193,8 @@ from ids`, start, min(start+10000, count), latencyPerfBase, count, 120*latencyPe
 				queryArgs := args
 				if kind == "summary" {
 					template = summaryTemplate
-					queryArgs = append(append([]any{}, args...), args...)
 				}
 				query := fmt.Sprintf(template, where)
-				if kind == "summary" {
-					query = fmt.Sprintf(template, where, where)
-				}
 				name := fmt.Sprintf("%s/%dd/%s", kind, days, scenario.name)
 				var reference any
 				forcedResults := map[string]any{}
@@ -439,10 +435,6 @@ select printf('%064x',i),?+i*3600000,'synthetic','model-'||(i%2),'codex','codex'
 				template := latencyPerfSQL(t, fn)
 				query := fmt.Sprintf(template, where)
 				queryArgs := args
-				if fn == "LatencySummaryWithFilter" {
-					query = fmt.Sprintf(template, where, where)
-					queryArgs = append(append([]any{}, args...), args...)
-				}
 				plan := strings.Join(latencyPerfPlan(t, db, query, queryArgs), "\n")
 				covered := strings.Contains(plan, "USING COVERING INDEX "+latencyCoverIndex)
 				if covered != (i == 0) {
@@ -512,16 +504,22 @@ func latencyPerfScan(t *testing.T, db *sql.DB, query string, args []any) [][3]in
 	for rows.Next() {
 		var row [3]int64
 		if columnCount == 3 {
-			err = rows.Scan(&row[0], &row[1], &row[2])
+			if err := rows.Scan(&row[0], &row[1], &row[2]); err != nil {
+				t.Fatal(err)
+			}
 		} else {
 			var kind string
-			err = rows.Scan(&kind, &row[1])
+			var value sql.NullInt64
+			if err := rows.Scan(&kind, &value); err != nil {
+				t.Fatal(err)
+			}
+			if !value.Valid {
+				continue
+			}
 			if kind == "ttft" {
 				row[0] = 1
 			}
-		}
-		if err != nil {
-			t.Fatal(err)
+			row[1] = value.Int64
 		}
 		result = append(result, row)
 	}

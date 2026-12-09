@@ -229,6 +229,17 @@ type AnalyticsCoverage struct {
 	ComparisonMaxDeletedTimestampMS int64                    `json:"comparison_max_deleted_timestamp_ms,omitempty"`
 	AuxiliaryRanges                 []AnalyticsCoverageRange `json:"auxiliary_ranges,omitempty"`
 	FidelityLimitations             []string                 `json:"fidelity_limitations"`
+	PricingUnavailable              bool                     `json:"pricing_unavailable,omitempty"`
+	PricingDegradedReason           string                   `json:"pricing_degraded_reason,omitempty"`
+	PricingDegradedDetail           string                   `json:"pricing_degraded_detail,omitempty"`
+	PricingAffectedFromMS           int64                    `json:"pricing_affected_from_ms,omitempty"`
+	PricingAffectedToMS             int64                    `json:"pricing_affected_to_ms,omitempty"`
+	PricingAffectedModels           []string                 `json:"pricing_affected_models,omitempty"`
+	ComparisonPricingUnavailable    bool                     `json:"comparison_pricing_unavailable,omitempty"`
+	ComparisonDegradedReason        string                   `json:"comparison_degraded_reason,omitempty"`
+	ComparisonDegradedDetail        string                   `json:"comparison_degraded_detail,omitempty"`
+	ComparisonAffectedFromMS        int64                    `json:"comparison_affected_from_ms,omitempty"`
+	ComparisonAffectedToMS          int64                    `json:"comparison_affected_to_ms,omitempty"`
 }
 
 type AnalyticsCoverageRange struct {
@@ -1007,7 +1018,7 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 			break
 		}
 	}
-	if coverageWarningRequired {
+	populateCoverageRawEventCounts := func() error {
 		populateRawEventCount := func(coverage *store.UsageArchiveRawCoverage) error {
 			if coverage == nil || coverage.RawDeletedEventCount > 0 {
 				return nil
@@ -1019,17 +1030,25 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 			coverage.RawEventCount = count
 			return nil
 		}
-		if err = populateRawEventCount(&rawCoverage); err != nil {
-			return Response{}, err
+		if countErr := populateRawEventCount(&rawCoverage); countErr != nil {
+			return countErr
 		}
-		if err = populateRawEventCount(comparisonRawCoverage); err != nil {
-			return Response{}, err
+		if countErr := populateRawEventCount(comparisonRawCoverage); countErr != nil {
+			return countErr
 		}
 		for index := range auxiliaryRawCoverage {
-			if err = populateRawEventCount(&auxiliaryRawCoverage[index].Coverage); err != nil {
-				return Response{}, err
+			if countErr := populateRawEventCount(&auxiliaryRawCoverage[index].Coverage); countErr != nil {
+				return countErr
 			}
 		}
+		return nil
+	}
+	rawCountsPopulated := false
+	if coverageWarningRequired {
+		if err = populateCoverageRawEventCounts(); err != nil {
+			return Response{}, err
+		}
+		rawCountsPopulated = true
 	}
 	var prices map[string]store.ModelPrice
 
@@ -1048,9 +1067,24 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	needsHourlyTimeline := req.Include.Timeline || req.Include.AnomalyPoints
 	hourlyTimelineRepresentable := rollupEligible && needsHourlyTimeline && s.hourlyReader.CanRepresentAnalyticsTimeline(req.FromMS, req.ToMS, granularity, location)
 	needsHourlyCore := needsHourlyAggregates || hourlyTimelineRepresentable
+	needsHourlyPricingGate := needsHourlyCore ||
+		needsHourlyTimeline ||
+		req.Include.ProviderStats ||
+		req.Include.ChannelShare ||
+		req.Include.APIKeyStats ||
+		req.Include.APIKeyTimeline ||
+		req.Include.CredentialStats ||
+		req.Include.CredentialTimeline ||
+		req.Include.AccountStats ||
+		req.Include.Heatmap ||
+		req.Include.FilterOptions
 	var hourlySnapshot usagehourly.Snapshot
 	hourlySnapshotAvailable := false
-	if rollupEligible && needsHourlyCore {
+	primaryPricingUnavailable := false
+	var primaryPricingDiagnostic store.UsagePricingCoverageDiagnostic
+	comparisonPricingUnavailable := false
+	var comparisonPricingDiagnostic store.UsagePricingCoverageDiagnostic
+	if rollupEligible && needsHourlyPricingGate {
 		edges, edgeErr := s.deletedHourlyEdges(ctx, req.FromMS, req.ToMS, rawCoverage.RawDeletedEventCount > 0)
 		if edgeErr != nil {
 			return Response{}, edgeErr
@@ -1064,15 +1098,30 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 			edges,
 		)
 		if hourlySnapshot.ReadError != nil {
-			return Response{}, hourlySnapshot.ReadError
+			if errors.Is(hourlySnapshot.ReadError, store.ErrUsagePricingCoverageIncomplete) && hourlySnapshot.CoreAvailable {
+				primaryPricingUnavailable = true
+				primaryPricingDiagnostic = hourlySnapshot.CoverageDiagnostic
+				hourlySnapshotAvailable = true
+				coverageWarningRequired = true
+			} else {
+				return Response{}, hourlySnapshot.ReadError
+			}
 		}
 	}
-	if hourlySnapshotAvailable {
+	if primaryPricingUnavailable {
+		prices = nil
+	} else if hourlySnapshotAvailable {
 		prices = hourlySnapshot.Prices
+		if prices == nil {
+			prices = map[string]store.ModelPrice{}
+		}
 	} else {
 		prices, err = s.store.LoadModelPrices(ctx)
 		if err != nil {
 			return Response{}, err
+		}
+		if prices == nil {
+			prices = map[string]store.ModelPrice{}
 		}
 	}
 
@@ -1269,8 +1318,20 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	}
 
 	var taskBuckets []store.TaskBucket
-	if req.Include.TaskBuckets || (req.Include.Summary && !compactSummary) {
+	var taskSummary store.TaskBucketSummary
+	if req.Include.TaskBuckets {
 		taskBuckets, err = s.store.TaskBucketsWithFilter(ctx, filter)
+		if err != nil {
+			return Response{}, err
+		}
+		taskSummary.ApproxTasks = int64(len(taskBuckets))
+		for _, bucket := range taskBuckets {
+			if bucket.Failure > 0 {
+				taskSummary.ApproxTaskFailures++
+			}
+		}
+	} else if req.Include.Summary && !compactSummary {
+		taskSummary, err = s.store.SummarizeTaskBucketsWithFilter(ctx, filter)
 		if err != nil {
 			return Response{}, err
 		}
@@ -1317,11 +1378,10 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 				return Response{}, err
 			}
 		}
-		summaryTaskBuckets := taskBuckets
 		if compactSummary {
-			summaryTaskBuckets = nil
+			taskSummary = store.TaskBucketSummary{}
 		}
-		response.Summary = buildSummary(agg, latencySummary, rollingAgg, activeDays, modelStats, summaryTaskBuckets, prices, zeroTokenModels)
+		response.Summary = buildSummary(agg, latencySummary, rollingAgg, activeDays, modelStats, taskSummary, prices, zeroTokenModels)
 		if compactSummary {
 			clearFullSummaryMetrics(response.Summary)
 		}
@@ -1357,10 +1417,11 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 						edges,
 					)
 					if prevSnapshot.ReadError != nil {
-						if errors.Is(prevSnapshot.ReadError, store.ErrUsagePricingCoverageIncomplete) &&
-							comparisonRawCoverage != nil &&
-							comparisonRawCoverage.RawDeletedEventCount > 0 {
+						if errors.Is(prevSnapshot.ReadError, store.ErrUsagePricingCoverageIncomplete) {
 							comparisonUnavailable = true
+							comparisonPricingUnavailable = true
+							comparisonPricingDiagnostic = prevSnapshot.CoverageDiagnostic
+							coverageWarningRequired = true
 						} else {
 							return Response{}, prevSnapshot.ReadError
 						}
@@ -1585,21 +1646,32 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 		}
 	}
 	if coverageWarningRequired {
+		if !rawCountsPopulated {
+			if err = populateCoverageRawEventCounts(); err != nil {
+				return Response{}, err
+			}
+		}
 		response.Coverage = buildAnalyticsCoverage(
 			req,
 			rawCoverage,
 			comparisonRawCoverage,
 			auxiliaryRawCoverage,
 			analyticsCoverageSources{
-				Summary:       summaryDerived,
-				ModelStats:    modelStatsDerived,
-				Comparison:    comparisonDerived,
-				Rolling:       rollingDerived,
-				Timeline:      timelineDerived,
-				AccountStats:  accountStatsDerived,
-				APIKeyStats:   apiKeyStatsDerived,
-				ChannelStats:  channelStatsDerived,
-				FilterOptions: filterOptionsDerived,
+				Summary:                      summaryDerived,
+				ModelStats:                   modelStatsDerived,
+				Comparison:                   comparisonDerived,
+				Rolling:                      rollingDerived,
+				Timeline:                     timelineDerived,
+				AccountStats:                 accountStatsDerived,
+				APIKeyStats:                  apiKeyStatsDerived,
+				ChannelStats:                 channelStatsDerived,
+				FilterOptions:                filterOptionsDerived,
+				PrimaryPricingUnavailable:    primaryPricingUnavailable,
+				PrimaryPricingDiagnostic:     primaryPricingDiagnostic,
+				ComparisonPricingUnavailable: comparisonPricingUnavailable,
+				ComparisonPricingDiagnostic:  comparisonPricingDiagnostic,
+				ComparisonFromMS:             comparisonFromMS,
+				ComparisonToMS:               comparisonToMS,
 			},
 		)
 	}
@@ -1613,15 +1685,21 @@ type analyticsAuxiliaryCoverage struct {
 }
 
 type analyticsCoverageSources struct {
-	Summary       bool
-	ModelStats    bool
-	Comparison    bool
-	Rolling       bool
-	Timeline      bool
-	AccountStats  bool
-	APIKeyStats   bool
-	ChannelStats  bool
-	FilterOptions bool
+	Summary                      bool
+	ModelStats                   bool
+	Comparison                   bool
+	Rolling                      bool
+	Timeline                     bool
+	AccountStats                 bool
+	APIKeyStats                  bool
+	ChannelStats                 bool
+	FilterOptions                bool
+	PrimaryPricingUnavailable    bool
+	PrimaryPricingDiagnostic     store.UsagePricingCoverageDiagnostic
+	ComparisonPricingUnavailable bool
+	ComparisonPricingDiagnostic  store.UsagePricingCoverageDiagnostic
+	ComparisonFromMS             int64
+	ComparisonToMS               int64
 }
 
 func buildAnalyticsCoverage(
@@ -1631,15 +1709,23 @@ func buildAnalyticsCoverage(
 	auxiliaryCoverage []analyticsAuxiliaryCoverage,
 	sources analyticsCoverageSources,
 ) *AnalyticsCoverage {
+	rawComplete := coverage.RawDeletedEventCount == 0 &&
+		(comparisonCoverage == nil || comparisonCoverage.RawDeletedEventCount == 0)
 	mode := "aggregate_only"
 	if coverage.RawEventCount > 0 || (comparisonCoverage != nil && comparisonCoverage.RawEventCount > 0) {
 		mode = "mixed"
 	}
 	for _, auxiliary := range auxiliaryCoverage {
+		if auxiliary.Coverage.RawDeletedEventCount > 0 {
+			rawComplete = false
+		}
 		if auxiliary.Coverage.RawEventCount > 0 {
 			mode = "mixed"
-			break
 		}
+	}
+	coreAggregateUsed := sources.Summary || sources.ModelStats || sources.Comparison || sources.Rolling || sources.Timeline
+	if rawComplete && !coreAggregateUsed {
+		mode = "raw"
 	}
 	limitations := make([]string, 0, 8)
 	appendLimitation := func(value string) {
@@ -1650,7 +1736,6 @@ func buildAnalyticsCoverage(
 		}
 		limitations = append(limitations, value)
 	}
-
 	if coverage.RawDeletedEventCount > 0 {
 		coreRequested := req.Include.Summary || req.Include.ModelShare || req.Include.ModelStats
 		coreDerived := true
@@ -1697,6 +1782,12 @@ func buildAnalyticsCoverage(
 	if comparisonCoverage != nil && comparisonCoverage.RawDeletedEventCount > 0 && !sources.Comparison {
 		appendLimitation("summary_comparison_requires_raw_events")
 	}
+	if sources.PrimaryPricingUnavailable {
+		appendLimitation("pricing_metrics_unavailable")
+	}
+	if sources.ComparisonPricingUnavailable {
+		appendLimitation("comparison_pricing_unavailable")
+	}
 	for _, auxiliary := range auxiliaryCoverage {
 		if auxiliary.Coverage.RawDeletedEventCount == 0 {
 			continue
@@ -1719,13 +1810,40 @@ func buildAnalyticsCoverage(
 	result := &AnalyticsCoverage{
 		Scope:                 scope,
 		Mode:                  mode,
-		RawComplete:           false,
-		CoreAggregateUsed:     sources.Summary || sources.ModelStats || sources.Comparison || sources.Rolling || sources.Timeline,
+		RawComplete:           rawComplete,
+		CoreAggregateUsed:     coreAggregateUsed,
 		RawEventCount:         coverage.RawEventCount,
 		RawDeletedEventCount:  coverage.RawDeletedEventCount,
 		MinDeletedTimestampMS: coverage.MinDeletedTimestampMS,
 		MaxDeletedTimestampMS: coverage.MaxDeletedTimestampMS,
 		FidelityLimitations:   limitations,
+	}
+	if sources.PrimaryPricingUnavailable {
+		result.PricingUnavailable = true
+		result.PricingDegradedReason = sources.PrimaryPricingDiagnostic.Reason
+		result.PricingDegradedDetail = sources.PrimaryPricingDiagnostic.Detail
+		result.PricingAffectedFromMS = sources.PrimaryPricingDiagnostic.AffectedFromMS
+		result.PricingAffectedToMS = sources.PrimaryPricingDiagnostic.AffectedToMS
+		if result.PricingAffectedFromMS == 0 {
+			result.PricingAffectedFromMS = req.FromMS
+		}
+		if result.PricingAffectedToMS == 0 {
+			result.PricingAffectedToMS = req.ToMS
+		}
+		result.PricingAffectedModels = sources.PrimaryPricingDiagnostic.AffectedModels
+	}
+	if sources.ComparisonPricingUnavailable {
+		result.ComparisonPricingUnavailable = true
+		result.ComparisonDegradedReason = sources.ComparisonPricingDiagnostic.Reason
+		result.ComparisonDegradedDetail = sources.ComparisonPricingDiagnostic.Detail
+		result.ComparisonAffectedFromMS = sources.ComparisonPricingDiagnostic.AffectedFromMS
+		result.ComparisonAffectedToMS = sources.ComparisonPricingDiagnostic.AffectedToMS
+		if result.ComparisonAffectedFromMS == 0 {
+			result.ComparisonAffectedFromMS = sources.ComparisonFromMS
+		}
+		if result.ComparisonAffectedToMS == 0 {
+			result.ComparisonAffectedToMS = sources.ComparisonToMS
+		}
 	}
 	if comparisonCoverage != nil {
 		result.ComparisonRawEventCount = comparisonCoverage.RawEventCount
@@ -2885,18 +3003,13 @@ func resolveAnalyticsLocation(timeZone string) (*time.Location, error) {
 	return location, nil
 }
 
-func buildSummary(agg store.Aggregate, latencySummary store.LatencySummary, rolling store.Aggregate, activeDays int64, modelStats []store.ModelStat, taskBuckets []store.TaskBucket, prices map[string]store.ModelPrice, zeroTokenModels []string) *Summary {
+func buildSummary(agg store.Aggregate, latencySummary store.LatencySummary, rolling store.Aggregate, activeDays int64, modelStats []store.ModelStat, taskSummary store.TaskBucketSummary, prices map[string]store.ModelPrice, zeroTokenModels []string) *Summary {
 	dayCount := activeDays
 	if dayCount <= 0 {
 		dayCount = 1
 	}
-	taskFailures := int64(0)
-	for _, bucket := range taskBuckets {
-		if bucket.Failure > 0 {
-			taskFailures++
-		}
-	}
-	approxTasks := int64(len(taskBuckets))
+	approxTasks := taskSummary.ApproxTasks
+	taskFailures := taskSummary.ApproxTaskFailures
 	totalCost := sumCost(modelStats, prices)
 	return &Summary{
 		TotalCalls:            agg.TotalCalls,
@@ -4990,8 +5103,15 @@ func sumCost(stats []store.ModelStat, prices map[string]store.ModelPrice) float6
 	return total
 }
 
+func monitoringModelCost(modelNames []string, serviceTier string, tokens pricing.ModelTokens, prices map[string]store.ModelPrice) float64 {
+	if prices == nil {
+		return 0
+	}
+	return pricing.CostForModelCandidatesWithServiceTier(modelNames, serviceTier, tokens, prices)
+}
+
 func costForStat(stat store.ModelStat, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
@@ -5008,7 +5128,7 @@ func costForStat(stat store.ModelStat, prices map[string]store.ModelPrice) float
 }
 
 func costForTimelinePoint(point store.TimelinePoint, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{point.BillingModel, point.Model}, point.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{point.BillingModel, point.Model}, point.ServiceTier, pricing.ModelTokens{
 		PricingModel:            point.PricingModel,
 		ContextThresholdTokens:  point.ContextThresholdTokens,
 		InputTokens:             point.InputTokens,
@@ -5025,7 +5145,7 @@ func costForTimelinePoint(point store.TimelinePoint, prices map[string]store.Mod
 }
 
 func costForHeatmapPoint(point store.HeatmapPoint, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{point.BillingModel, point.Model}, point.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{point.BillingModel, point.Model}, point.ServiceTier, pricing.ModelTokens{
 		PricingModel:            point.PricingModel,
 		ContextThresholdTokens:  point.ContextThresholdTokens,
 		InputTokens:             point.InputTokens,
@@ -5042,7 +5162,7 @@ func costForHeatmapPoint(point store.HeatmapPoint, prices map[string]store.Model
 }
 
 func costForChannelStat(stat store.ChannelModelStat, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
@@ -5059,7 +5179,7 @@ func costForChannelStat(stat store.ChannelModelStat, prices map[string]store.Mod
 }
 
 func costForChannelProviderStat(stat store.ChannelProviderModelStat, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
@@ -5076,7 +5196,7 @@ func costForChannelProviderStat(stat store.ChannelProviderModelStat, prices map[
 }
 
 func costForAccountModelStat(stat store.AccountModelStat, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
@@ -5093,7 +5213,7 @@ func costForAccountModelStat(stat store.AccountModelStat, prices map[string]stor
 }
 
 func costForAPIKeyModelStat(stat store.APIKeyModelStat, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
@@ -5110,7 +5230,7 @@ func costForAPIKeyModelStat(stat store.APIKeyModelStat, prices map[string]store.
 }
 
 func costForCredentialModelStat(stat store.CredentialModelStat, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
@@ -5127,7 +5247,7 @@ func costForCredentialModelStat(stat store.CredentialModelStat, prices map[strin
 }
 
 func costForCredentialTimelinePoint(point store.CredentialTimelinePoint, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{point.BillingModel, point.Model}, point.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{point.BillingModel, point.Model}, point.ServiceTier, pricing.ModelTokens{
 		PricingModel:            point.PricingModel,
 		ContextThresholdTokens:  point.ContextThresholdTokens,
 		InputTokens:             point.InputTokens,
@@ -5144,7 +5264,7 @@ func costForCredentialTimelinePoint(point store.CredentialTimelinePoint, prices 
 }
 
 func costForAPIKeyTimelinePoint(point store.APIKeyTimelinePoint, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{point.BillingModel, point.Model}, point.ServiceTier, pricing.ModelTokens{
+	return monitoringModelCost([]string{point.BillingModel, point.Model}, point.ServiceTier, pricing.ModelTokens{
 		PricingModel:            point.PricingModel,
 		ContextThresholdTokens:  point.ContextThresholdTokens,
 		InputTokens:             point.InputTokens,

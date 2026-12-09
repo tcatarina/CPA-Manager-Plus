@@ -67,30 +67,115 @@ func (r *repository) LoadAccountRowsFromEventsTx(ctx context.Context, tx *sql.Tx
 
 // VerifyRetainedPricingRebuildSourceTx proves that every raw event removed by
 // the supported archive flow is still available from the compatible monitoring
-// projection. Structural model-price mutations call this before commit so an
-// unrecoverable pricing revision can never become active.
+// projection with matching timestamps. Structural model-price mutations call
+// this before commit so an unrecoverable pricing revision can never become
+// active.
 func VerifyRetainedPricingRebuildSourceTx(ctx context.Context, tx *sql.Tx) error {
-	_, _, err := retainedPricingRebuildSourceTx(ctx, tx)
+	deletedRuns, err := deletedArchivedRunsTx(ctx, tx)
+	if err != nil || len(deletedRuns) == 0 {
+		return err
+	}
+	_, err = verifyRetainedPricingRebuildSourceForRunsTx(ctx, tx, deletedRuns)
 	return err
 }
 
-// retainedPricingRebuildSourceTx returns the exact event source and target ID
-// used only for full pricing rebuilds. Live raw rows are authoritative when
-// present; the projection contributes only events whose raw rows were deleted.
-// This keeps the rebuild source duplicate-free while preserving original event
-// IDs for the existing checkpoint state machine.
-func retainedPricingRebuildSourceTx(ctx context.Context, tx *sql.Tx) (string, int64, error) {
-	var hasDeletedRaw bool
-	if err := tx.QueryRowContext(ctx, `select exists (
-		select 1 from usage_archive_event_refs where raw_deleted_at_ms is not null
-	)`).Scan(&hasDeletedRaw); err != nil {
-		return "", 0, err
+func verifyRetainedPricingRebuildSourceForRunsTx(ctx context.Context, tx *sql.Tx, deletedRuns []string) (int64, error) {
+	coverageID, err := validateRetainedProjectionCoverageTx(ctx, tx)
+	if err != nil {
+		return 0, err
 	}
-	if !hasDeletedRaw {
-		latestID, err := latestEventID(ctx, tx)
-		return "usage_events", latestID, err
+	if err := verifyRetainedPricingRebuildRunsTx(ctx, tx, deletedRuns, coverageID); err != nil {
+		return 0, err
 	}
+	return coverageID, nil
+}
 
+// retainedPricingRebuildBatchSource pushes the narrow batch ID range directly
+// into both UNION ALL arms so SQLite uses primary-key range scans on
+// usage_events and usage_monitoring_event_projection_v1 even inside CTEs.
+func retainedPricingRebuildBatchSource(afterID, throughID, coverageID int64) (string, []any) {
+	projectionUpper := throughID
+	if coverageID < projectionUpper {
+		projectionUpper = coverageID
+	}
+	source := fmt.Sprintf(`(select e.id, e.%s from usage_events e
+		where e.id > ? and e.id <= ?
+		union all
+		select p.event_id as id, p.%s
+		from %s p
+		where p.event_id > ? and p.event_id <= ?
+			and exists (
+				select 1 from usage_archive_event_refs archived
+				where archived.timestamp_ms = p.timestamp_ms
+					and archived.raw_event_id = p.event_id
+					and archived.raw_deleted_at_ms is not null
+					and not exists (
+						select 1 from usage_events live where live.event_hash = archived.event_hash
+					)
+			))`,
+		strings.Join(retainedPricingColumns, ", e."),
+		strings.Join(retainedPricingColumns, ", p."),
+		usageprojection.EventTable,
+	)
+	return source, []any{afterID, throughID, afterID, projectionUpper}
+}
+
+// deletedArchivedRunsTx discovers archive run IDs that have at least one
+// deleted raw event via a loose index scan over (run_id, raw_event_id) and
+// (run_id, raw_deleted_at_ms, raw_event_id), avoiding full-table scans when
+// archive refs are empty or not yet deleted.
+func deletedArchivedRunsTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `with recursive runs(run_id) as (
+		select min(run_id) from usage_archive_event_refs
+		union all
+		select (select min(run_id) from usage_archive_event_refs where run_id > runs.run_id)
+		from runs
+		where run_id is not null
+	)
+	select run_id from runs
+	where run_id is not null
+		and exists (
+			select 1 from usage_archive_event_refs archived
+			where archived.run_id = runs.run_id
+				and archived.raw_deleted_at_ms is not null
+		)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []string
+	for rows.Next() {
+		var runID string
+		if err := rows.Scan(&runID); err != nil {
+			return nil, err
+		}
+		runs = append(runs, runID)
+	}
+	return runs, rows.Err()
+}
+
+func hasDeletedArchivedRawEventsTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var hasDeleted bool
+	err := tx.QueryRowContext(ctx, `with recursive runs(run_id) as (
+		select min(run_id) from usage_archive_event_refs
+		union all
+		select (select min(run_id) from usage_archive_event_refs where run_id > runs.run_id)
+		from runs
+		where run_id is not null
+	)
+	select exists (
+		select 1 from runs
+		where run_id is not null
+			and exists (
+				select 1 from usage_archive_event_refs archived
+				where archived.run_id = runs.run_id
+					and archived.raw_deleted_at_ms is not null
+			)
+	)`).Scan(&hasDeleted)
+	return hasDeleted, err
+}
+
+func validateRetainedProjectionCoverageTx(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var schemaVersion int
 	var revision, status string
 	var coverageID int64
@@ -99,62 +184,209 @@ func retainedPricingRebuildSourceTx(ctx context.Context, tx *sql.Tx) (string, in
 		&schemaVersion, &revision, &status, &coverageID,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", 0, fmt.Errorf("%w: retained usage projection state is unavailable", ErrRetainedPricingHistoryIncomplete)
+			return 0, fmt.Errorf("%w: retained usage projection state is unavailable", ErrRetainedPricingHistoryIncomplete)
 		}
-		return "", 0, err
+		return 0, err
 	}
 	if schemaVersion != 1 ||
 		revision != usageidentity.MonitoringProjectionStructureRevision() ||
 		status == "clearing" {
-		return "", 0, fmt.Errorf("%w: retained usage projection is incompatible or rebuilding", ErrRetainedPricingHistoryIncomplete)
+		return 0, fmt.Errorf("%w: retained usage projection is incompatible or rebuilding", ErrRetainedPricingHistoryIncomplete)
+	}
+	return coverageID, nil
+}
+
+func verifyRetainedPricingRebuildRunsTx(ctx context.Context, tx *sql.Tx, deletedRuns []string, coverageID int64) error {
+	for _, runID := range deletedRuns {
+		var incomplete bool
+		if err := tx.QueryRowContext(ctx, `select exists (
+			select 1
+			from usage_archive_event_refs archived
+			left join usage_monitoring_event_projection_v1 p
+				on p.event_id = archived.raw_event_id
+			where archived.run_id = ?
+				and archived.raw_deleted_at_ms is not null
+				and case
+					when archived.raw_event_id > ?
+						or p.event_id is null
+						or p.timestamp_ms is null
+						or p.timestamp_ms <> archived.timestamp_ms
+					then not exists (
+						select 1 from usage_events live where live.event_hash = archived.event_hash
+					)
+					else 0
+				end
+		)`, runID, coverageID).Scan(&incomplete); err != nil {
+			return err
+		}
+		if incomplete {
+			return fmt.Errorf("%w: retained usage projection is missing or mismatched for a deleted pricing event", ErrRetainedPricingHistoryIncomplete)
+		}
+	}
+	return nil
+}
+
+func verifyRetainedPricingRebuildWindowTx(ctx context.Context, tx *sql.Tx, deletedRuns []string, coverageID, afterID, throughID int64) error {
+	if throughID <= afterID {
+		return nil
+	}
+	for _, runID := range deletedRuns {
+		var incomplete bool
+		if err := tx.QueryRowContext(ctx, `select exists (
+			select 1
+			from usage_archive_event_refs archived
+			left join usage_monitoring_event_projection_v1 p
+				on p.event_id = archived.raw_event_id
+			where archived.run_id = ?
+				and archived.raw_event_id > ?
+				and archived.raw_event_id <= ?
+				and archived.raw_deleted_at_ms is not null
+				and case
+					when archived.raw_event_id > ?
+						or p.event_id is null
+						or p.timestamp_ms is null
+						or p.timestamp_ms <> archived.timestamp_ms
+					then not exists (
+						select 1 from usage_events live where live.event_hash = archived.event_hash
+					)
+					else 0
+				end
+		)`, runID, afterID, throughID, coverageID).Scan(&incomplete); err != nil {
+			return err
+		}
+		if incomplete {
+			return fmt.Errorf("%w: retained usage projection is missing or mismatched for a deleted pricing event", ErrRetainedPricingHistoryIncomplete)
+		}
+	}
+	return nil
+}
+
+func latestRetainedEventIDTx(ctx context.Context, tx *sql.Tx, deletedRuns []string) (int64, error) {
+	maxID, err := latestEventID(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	for _, runID := range deletedRuns {
+		var runMaxID int64
+		err := tx.QueryRowContext(ctx, `select archived.raw_event_id
+			from usage_archive_event_refs archived
+			where archived.run_id = ?
+				and archived.raw_event_id > ?
+				and archived.raw_deleted_at_ms is not null
+				and not exists (
+					select 1 from usage_events live where live.event_hash = archived.event_hash
+				)
+			order by archived.raw_event_id desc
+			limit 1`, runID, maxID).Scan(&runMaxID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if runMaxID > maxID {
+			maxID = runMaxID
+		}
+	}
+	return maxID, nil
+}
+
+func retainedRebuildBatchIDsTx(ctx context.Context, tx *sql.Tx, deletedRuns []string, afterID, targetEventID int64, limit int) ([]int64, bool, error) {
+	if targetEventID <= afterID || limit <= 0 {
+		return []int64{}, false, nil
+	}
+	liveIDs, err := liveEventIDsThrough(ctx, tx, afterID, targetEventID, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	archivedUpper := targetEventID
+	if len(liveIDs) == limit {
+		archivedUpper = liveIDs[limit-1]
 	}
 
-	var incomplete bool
-	if err := tx.QueryRowContext(ctx, `select exists (
-		select 1
-		from usage_archive_event_refs archived
-		left join usage_monitoring_event_projection_v1 p
-			on p.event_id = archived.raw_event_id
-		where archived.raw_deleted_at_ms is not null
-			and not exists (
-				select 1 from usage_events live where live.event_hash = archived.event_hash
-			)
-			and (archived.raw_event_id > ? or p.event_id is null)
-	)`, coverageID).Scan(&incomplete); err != nil {
-		return "", 0, err
-	}
-	if incomplete {
-		return "", 0, fmt.Errorf("%w: retained usage projection is missing a deleted pricing event", ErrRetainedPricingHistoryIncomplete)
+	var archivedIDs []int64
+	for _, runID := range deletedRuns {
+		if archivedUpper <= afterID {
+			break
+		}
+		rows, err := tx.QueryContext(ctx, `select archived.raw_event_id
+			from usage_archive_event_refs archived
+			where archived.run_id = ?
+				and archived.raw_event_id > ?
+				and archived.raw_event_id <= ?
+				and archived.raw_deleted_at_ms is not null
+				and not exists (
+					select 1 from usage_events live where live.event_hash = archived.event_hash
+				)
+			order by archived.raw_event_id
+			limit ?`, runID, afterID, archivedUpper, limit)
+		if err != nil {
+			return nil, false, err
+		}
+		var runIDs []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, false, err
+			}
+			runIDs = append(runIDs, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, false, err
+		}
+		rows.Close()
+		if len(runIDs) == 0 {
+			continue
+		}
+		archivedIDs = mergeUniqueSortedIDs(archivedIDs, runIDs, limit)
+		combined := mergeUniqueSortedIDs(liveIDs, archivedIDs, limit)
+		if len(combined) == limit && combined[limit-1] < archivedUpper {
+			archivedUpper = combined[limit-1]
+		}
 	}
 
-	var latestID int64
-	if err := tx.QueryRowContext(ctx, `select coalesce(max(event_id), 0) from (
-		select id as event_id from usage_events
-		union all
-		select archived.raw_event_id as event_id
-		from usage_archive_event_refs archived
-		where archived.raw_deleted_at_ms is not null
-			and not exists (
-				select 1 from usage_events live where live.event_hash = archived.event_hash
-			)
-	)`).Scan(&latestID); err != nil {
-		return "", 0, err
+	ids := mergeUniqueSortedIDs(liveIDs, archivedIDs, limit)
+	if len(ids) == 0 {
+		return ids, false, nil
 	}
+	lastID := ids[len(ids)-1]
+	hasArchived := len(archivedIDs) > 0 && archivedIDs[0] <= lastID
+	return ids, hasArchived, nil
+}
 
-	source := fmt.Sprintf(`(select e.id, e.%s from usage_events e
-		union all
-		select p.event_id as id, p.%s
-		from usage_archive_event_refs archived
-		join %s p on p.event_id = archived.raw_event_id
-		where archived.raw_deleted_at_ms is not null
-			and not exists (
-				select 1 from usage_events live where live.event_hash = archived.event_hash
-			))`,
-		strings.Join(retainedPricingColumns, ", e."),
-		strings.Join(retainedPricingColumns, ", p."),
-		usageprojection.EventTable,
-	)
-	return source, latestID, nil
+func mergeUniqueSortedIDs(a, b []int64, limit int) []int64 {
+	if limit <= 0 || (len(a) == 0 && len(b) == 0) {
+		return []int64{}
+	}
+	out := make([]int64, 0, min(len(a)+len(b), limit))
+	i, j := 0, 0
+	for len(out) < limit && (i < len(a) || j < len(b)) {
+		var next int64
+		switch {
+		case i >= len(a):
+			next = b[j]
+			j++
+		case j >= len(b):
+			next = a[i]
+			i++
+		case a[i] < b[j]:
+			next = a[i]
+			i++
+		case b[j] < a[i]:
+			next = b[j]
+			j++
+		default:
+			next = a[i]
+			i++
+			j++
+		}
+		if len(out) == 0 || out[len(out)-1] != next {
+			out = append(out, next)
+		}
+	}
+	return out
 }
 
 // retainedEventSourceTx prefers the original raw event whenever it still exists.

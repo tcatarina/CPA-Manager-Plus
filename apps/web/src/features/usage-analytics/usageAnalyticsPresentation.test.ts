@@ -368,4 +368,92 @@ describe('usageAnalyticsPresentation', () => {
     expect(attentionCards).toHaveLength(1);
     expect(attentionCards[0].label).toBe('usage_analytics.metric_estimated_cost');
   });
+
+  it('displays cost cards as unavailable instead of $0.00 when pricing is degraded', () => {
+    const degradedSummary = {
+      ...summary,
+      estimatedCost: 0,
+      averageCostPerCall: 0,
+    };
+    const overviewCards = buildUsageOverviewSummaryCards({
+      anomalyCount: 0,
+      locale: 'en',
+      pricingUnavailable: true,
+      reasoningTokens: 0,
+      summary: degradedSummary,
+      summaryDelta: {
+        hasComparison: true,
+        requestCount: 0.2,
+        totalTokens: 0.15,
+        estimatedCost: 0,
+      },
+      t,
+    });
+    const costCard = overviewCards.find(
+      (card) => card.label === 'usage_analytics.metric_estimated_cost'
+    );
+    expect(costCard).toMatchObject({
+      value: '—',
+      meta: 'usage_analytics.pricing_unavailable_short',
+      showModelPriceAttention: false,
+    });
+    expect(
+      overviewCards.find((card) => card.label === 'usage_analytics.metric_request_count')?.value
+    ).toBe('2.4K');
+
+    const modelCards = buildUsageModelSummaryCards({
+      locale: 'en',
+      modelRows: [
+        {
+          id: 'gpt-5.6-sol-tw',
+          label: 'gpt-5.6-sol-tw',
+          requestCount: 10,
+          successCount: 10,
+          failureCount: 0,
+          successRate: 1,
+          totalTokens: 950,
+          inputTokens: 750,
+          outputTokens: 200,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          estimatedCost: 0,
+          averageLatencyMs: null,
+          share: 0.95,
+        },
+        {
+          id: 'gpt-5.6-mini',
+          label: 'gpt-5.6-mini',
+          requestCount: 2,
+          successCount: 2,
+          failureCount: 0,
+          successRate: 1,
+          totalTokens: 50,
+          inputTokens: 40,
+          outputTokens: 10,
+          cachedTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          estimatedCost: 0,
+          averageLatencyMs: null,
+          share: 0.05,
+        },
+      ],
+      pricingUnavailable: true,
+      summary: degradedSummary,
+      t,
+    });
+    expect(
+      modelCards.find((card) => card.label === 'usage_analytics.model_top_cost_share')?.value
+    ).toBe('—');
+    expect(
+      modelCards.find((card) => card.label === 'usage_analytics.model_long_tail_share')
+    ).toMatchObject({
+      meta: 'usage_analytics.pricing_unavailable_short',
+      value: '—',
+    });
+    expect(
+      modelCards.find((card) => card.label === 'usage_analytics.metric_estimated_cost')?.value
+    ).toBe('—');
+  });
 });

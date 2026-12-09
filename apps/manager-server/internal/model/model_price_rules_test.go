@@ -1,6 +1,9 @@
 package model
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestNormalizeModelPriceContextTiersSortsAndRejectsDuplicates(t *testing.T) {
 	tiers, err := NormalizeModelPriceContextTiers([]ModelPriceContextTier{
@@ -141,4 +144,150 @@ func TestModelPriceStructureRevisionIgnoresRatesButTracksThresholds(t *testing.T
 	if got := ModelPriceStructureRevision(thresholdUpdate); got == revision {
 		t.Fatalf("threshold revision did not change: %q", got)
 	}
+}
+
+func TestStructurallyChangedModelPriceKeysAndRevisionEquivalence(t *testing.T) {
+	base := map[string]ModelPrice{
+		"model-a": {Prompt: 1, Completion: 2},
+		"model-b": {
+			Prompt: 3,
+			ContextTiers: []ModelPriceContextTier{
+				{ThresholdTokens: 200_000, Prompt: 6, PromptConfigured: true},
+				{ThresholdTokens: 32_000, Prompt: 4, PromptConfigured: true},
+			},
+			ServiceTiers: []ModelPriceServiceTier{
+				{Mode: "fast", ServiceTier: "priority", Prompt: 5, PromptConfigured: true},
+			},
+		},
+	}
+
+	t.Run("ignores rates, service tiers, metadata, and unsorted tier slice order", func(t *testing.T) {
+		equivalent := map[string]ModelPrice{
+			"model-a": {
+				Prompt:        99,
+				Completion:    199,
+				Cache:         10,
+				CacheRead:     11,
+				CacheCreation: 12,
+				Source:        "sync",
+				UpdatedAtMS:   123456,
+				ServiceTiers: []ModelPriceServiceTier{
+					{Mode: "flex", ServiceTier: "flex", Prompt: 0.5, PromptConfigured: true},
+				},
+			},
+			"model-b": {
+				Prompt: 30,
+				ContextTiers: []ModelPriceContextTier{
+					{ThresholdTokens: 32_000, Prompt: 40, PromptConfigured: true},
+					{ThresholdTokens: 200_000, Prompt: 60, PromptConfigured: true},
+				},
+				ServiceTiers: []ModelPriceServiceTier{
+					{Mode: "fast", ServiceTier: "priority", Prompt: 50, PromptConfigured: true},
+				},
+			},
+		}
+		if got := StructurallyChangedModelPriceKeys(base, equivalent); len(got) != 0 {
+			t.Fatalf("StructurallyChangedModelPriceKeys = %v, want empty", got)
+		}
+	})
+
+	t.Run("reports sorted added, deleted, and threshold-changed keys", func(t *testing.T) {
+		updated := map[string]ModelPrice{
+			"model-b": {
+				Prompt: 3,
+				ContextTiers: []ModelPriceContextTier{
+					{ThresholdTokens: 32_000, Prompt: 4, PromptConfigured: true},
+					{ThresholdTokens: 256_000, Prompt: 6, PromptConfigured: true},
+				},
+			},
+			"model-c": {Prompt: 7},
+			"model-0": {Prompt: 0.5},
+		}
+		got := StructurallyChangedModelPriceKeys(base, updated)
+		want := []string{"model-0", "model-a", "model-b", "model-c"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("StructurallyChangedModelPriceKeys = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("zero changed keys iff ModelPriceStructureRevision equal", func(t *testing.T) {
+		variants := []struct {
+			name   string
+			prices map[string]ModelPrice
+		}{
+			{name: "nil", prices: nil},
+			{name: "empty", prices: map[string]ModelPrice{}},
+			{name: "base", prices: base},
+			{
+				name: "rate-and-service-changed",
+				prices: map[string]ModelPrice{
+					"model-a": {
+						Prompt: 9,
+						ServiceTiers: []ModelPriceServiceTier{
+							{Mode: "priority", ServiceTier: "priority", Prompt: 12, PromptConfigured: true},
+						},
+					},
+					"model-b": {
+						Prompt: 1,
+						ContextTiers: []ModelPriceContextTier{
+							{ThresholdTokens: 32_000, Prompt: 2, PromptConfigured: true},
+							{ThresholdTokens: 200_000, Prompt: 3, PromptConfigured: true},
+						},
+					},
+				},
+			},
+			{
+				name: "added-tier",
+				prices: map[string]ModelPrice{
+					"model-a": {Prompt: 1, Completion: 2},
+					"model-b": {
+						Prompt: 3,
+						ContextTiers: []ModelPriceContextTier{
+							{ThresholdTokens: 32_000, Prompt: 4, PromptConfigured: true},
+							{ThresholdTokens: 128_000, Prompt: 5, PromptConfigured: true},
+							{ThresholdTokens: 200_000, Prompt: 6, PromptConfigured: true},
+						},
+					},
+				},
+			},
+			{
+				name: "duplicate-threshold-len-diff",
+				prices: map[string]ModelPrice{
+					"model-a": {Prompt: 1, Completion: 2},
+					"model-b": {
+						Prompt: 3,
+						ContextTiers: []ModelPriceContextTier{
+							{ThresholdTokens: 32_000, Prompt: 4, PromptConfigured: true},
+							{ThresholdTokens: 32_000, Prompt: 4, PromptConfigured: true},
+							{ThresholdTokens: 200_000, Prompt: 6, PromptConfigured: true},
+						},
+					},
+				},
+			},
+			{
+				name: "added-model",
+				prices: map[string]ModelPrice{
+					"model-a": {Prompt: 1, Completion: 2},
+					"model-b": {
+						Prompt: 3,
+						ContextTiers: []ModelPriceContextTier{
+							{ThresholdTokens: 200_000, Prompt: 6, PromptConfigured: true},
+							{ThresholdTokens: 32_000, Prompt: 4, PromptConfigured: true},
+						},
+					},
+					"model-c": {Prompt: 1},
+				},
+			},
+		}
+		for _, lhs := range variants {
+			for _, rhs := range variants {
+				changed := StructurallyChangedModelPriceKeys(lhs.prices, rhs.prices)
+				sameRev := ModelPriceStructureRevision(lhs.prices) == ModelPriceStructureRevision(rhs.prices)
+				if (len(changed) == 0) != sameRev {
+					t.Fatalf("%s vs %s: len(changed)=%d (%v), sameRev=%v",
+						lhs.name, rhs.name, len(changed), changed, sameRev)
+				}
+			}
+		}
+	})
 }

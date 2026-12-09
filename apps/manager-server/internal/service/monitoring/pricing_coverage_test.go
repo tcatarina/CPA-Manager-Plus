@@ -131,7 +131,7 @@ func TestAccountHistoryRecoversOnlineProjectionGap(t *testing.T) {
 	}
 }
 
-func TestAnalyticsIncompletePricingFailsClosedWithoutCompatibleEvents(t *testing.T) {
+func TestAnalyticsDegradesCoreOnlyWhenPricingProjectionIncomplete(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		sql  string
@@ -150,11 +150,194 @@ func TestAnalyticsIncompletePricingFailsClosedWithoutCompatibleEvents(t *testing
 			if _, err := sqlDB.ExecContext(ctx, test.sql); err != nil {
 				t.Fatal(err)
 			}
+			before := pricingCoverageCounts(t, sqlDB)
 			got, err := New(db, true).Analytics(ctx, request)
-			if !errors.Is(err, store.ErrUsagePricingCoverageIncomplete) || got.Summary != nil {
-				t.Fatalf("incomplete history returned success: summary=%#v error=%v", got.Summary, err)
+			if err != nil {
+				t.Fatalf("expected degraded analytics response instead of error, got: %v", err)
+			}
+			if got.Summary == nil || got.Summary.TotalCalls != 7 || got.Summary.TotalTokens != 870_281 || got.Summary.TotalCost != 0 {
+				t.Fatalf("unexpected degraded summary: %#v", got.Summary)
+			}
+			if got.Coverage == nil || !got.Coverage.PricingUnavailable {
+				t.Fatalf("expected coverage.pricing_unavailable=true, got: %#v", got.Coverage)
+			}
+			if got.Coverage.PricingDegradedReason == "" {
+				t.Fatalf("expected non-empty pricing_degraded_reason: %#v", got.Coverage)
+			}
+			if !containsString(got.Coverage.FidelityLimitations, "pricing_metrics_unavailable") {
+				t.Fatalf("expected pricing_metrics_unavailable in limitations: %#v", got.Coverage.FidelityLimitations)
+			}
+			if after := pricingCoverageCounts(t, sqlDB); after != before {
+				t.Fatalf("degraded read mutated database state: before=%v after=%v", before, after)
 			}
 		})
+	}
+}
+
+func TestAnalyticsIncompletePricingFailsClosedWhenCoreUnavailable(t *testing.T) {
+	db, sqlDB, request, _ := pricingCoverageFixture(t)
+	ctx := context.Background()
+	// Shift start into the middle of an archived hour so LeftEdgeDeleted=true requires projection_v1 for core accuracy.
+	request.FromMS += 500
+	if _, err := sqlDB.ExecContext(ctx, `delete from usage_monitoring_event_projection_v1 where event_id not in (select id from usage_events)`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := New(db, true).Analytics(ctx, request)
+	if !errors.Is(err, store.ErrUsagePricingCoverageIncomplete) || got.Summary != nil {
+		t.Fatalf("expected fail-closed when deleted core edge cannot be verified: summary=%#v error=%v", got.Summary, err)
+	}
+}
+
+func TestAnalyticsComparisonPeriodModelIdentityMismatchDegradesCleanly(t *testing.T) {
+	db, sqlDB, fromMS := modelIdentityMismatchFixture(t)
+	ctx := context.Background()
+	hour := time.Hour.Milliseconds()
+
+	// Corrupt comparison hour model identity in usage_hourly_aggregate_v1 while keeping raw intact (RawDeletedEventCount == 0).
+	if _, err := sqlDB.ExecContext(
+		ctx,
+		`update usage_hourly_aggregate_v1 set model = 'gpt-5.6-sol-tw', billing_model = 'gpt-5.6-sol-tw' where bucket_ms = ?`,
+		fromMS-hour,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	before := pricingCoverageCounts(t, sqlDB)
+	got, err := New(db, true).Analytics(ctx, Request{
+		FromMS:   fromMS,
+		ToMS:     fromMS + hour,
+		NowMS:    fromMS + hour,
+		TimeZone: "UTC",
+		Include: Include{
+			Summary:           true,
+			SummaryComparison: true,
+			Timeline:          true,
+			ModelStats:        true,
+			Granularity:       "hour",
+		},
+	})
+	if err != nil {
+		t.Fatalf("comparison model-identity mismatch failed analytics: %v", err)
+	}
+	if got.Summary == nil || got.Summary.TotalCalls != 1 || got.Summary.TotalCost <= 0 {
+		t.Fatalf("expected healthy primary summary with non-zero cost, got: %#v", got.Summary)
+	}
+	if got.SummaryComparison != nil {
+		t.Fatalf("expected summary comparison to be omitted when comparison pricing mismatches: %#v", got.SummaryComparison)
+	}
+	if got.Coverage == nil {
+		t.Fatalf("expected coverage diagnostics")
+	}
+	if !got.Coverage.RawComplete || got.Coverage.RawDeletedEventCount != 0 || got.Coverage.ComparisonRawDeletedEventCount != 0 {
+		t.Fatalf("expected RawComplete=true with zero deleted raw events: %#v", got.Coverage)
+	}
+	if got.Coverage.PricingUnavailable || !got.Coverage.ComparisonPricingUnavailable {
+		t.Fatalf("unexpected pricing availability flags: %#v", got.Coverage)
+	}
+	if got.Coverage.ComparisonDegradedReason != "model_identity_mismatch" {
+		t.Fatalf("comparison_degraded_reason = %q, want model_identity_mismatch", got.Coverage.ComparisonDegradedReason)
+	}
+	if got.Coverage.ComparisonAffectedFromMS != fromMS-hour || got.Coverage.ComparisonAffectedToMS != fromMS {
+		t.Fatalf("comparison affected window = [%d, %d), want [%d, %d)",
+			got.Coverage.ComparisonAffectedFromMS, got.Coverage.ComparisonAffectedToMS, fromMS-hour, fromMS)
+	}
+	if !containsString(got.Coverage.FidelityLimitations, "comparison_pricing_unavailable") {
+		t.Fatalf("expected comparison_pricing_unavailable limitation: %#v", got.Coverage.FidelityLimitations)
+	}
+	if after := pricingCoverageCounts(t, sqlDB); after != before {
+		t.Fatalf("read path mutated database state: before=%v after=%v", before, after)
+	}
+}
+
+func TestAnalyticsPrimaryPeriodModelIdentityMismatchDegradesCleanly(t *testing.T) {
+	db, sqlDB, fromMS := modelIdentityMismatchFixture(t)
+	ctx := context.Background()
+	hour := time.Hour.Milliseconds()
+
+	// Corrupt primary hour model identity in usage_hourly_aggregate_v1 while keeping raw intact (RawDeletedEventCount == 0).
+	if _, err := sqlDB.ExecContext(
+		ctx,
+		`update usage_hourly_aggregate_v1 set model = 'gpt-5.6-sol-tw', billing_model = 'gpt-5.6-sol-tw' where bucket_ms = ?`,
+		fromMS,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	before := pricingCoverageCounts(t, sqlDB)
+	got, err := New(db, true).Analytics(ctx, Request{
+		FromMS:   fromMS,
+		ToMS:     fromMS + hour,
+		NowMS:    fromMS + hour,
+		TimeZone: "UTC",
+		Include: Include{
+			Summary:       true,
+			Timeline:      true,
+			ModelStats:    true,
+			ModelShare:    true,
+			ProviderStats: true,
+			APIKeyStats:   true,
+			Granularity:   "hour",
+		},
+	})
+	if err != nil {
+		t.Fatalf("primary model-identity mismatch failed analytics: %v", err)
+	}
+	if got.Summary == nil || got.Summary.TotalCalls != 1 || got.Summary.TotalTokens != 120_050 || got.Summary.TotalCost != 0 || got.Summary.AverageCostPerCall != 0 {
+		t.Fatalf("unexpected degraded primary summary: %#v", got.Summary)
+	}
+	if got.Summary.AverageLatencyMS == nil || *got.Summary.AverageLatencyMS <= 0 {
+		t.Fatalf("expected latency metrics to remain intact: %#v", got.Summary.AverageLatencyMS)
+	}
+	if len(got.Timeline) != 1 || got.Timeline[0].Calls != 1 || got.Timeline[0].TotalTokens != 120_050 || got.Timeline[0].Cost != 0 {
+		t.Fatalf("unexpected degraded timeline: %#v", got.Timeline)
+	}
+	if len(got.ModelStats) != 1 || got.ModelStats[0].Model != "gpt-5.6-sol-tw" || got.ModelStats[0].Calls != 1 || got.ModelStats[0].Cost != 0 {
+		t.Fatalf("unexpected degraded model stats: %#v", got.ModelStats)
+	}
+	if len(got.ProviderStats) != 1 || got.ProviderStats[0].Calls != 1 || got.ProviderStats[0].Cost != 0 {
+		t.Fatalf("unexpected degraded provider stats: %#v", got.ProviderStats)
+	}
+	if len(got.APIKeyStats) != 1 || got.APIKeyStats[0].Calls != 1 || got.APIKeyStats[0].Cost != 0 {
+		t.Fatalf("unexpected degraded api key stats: %#v", got.APIKeyStats)
+	}
+	if got.Coverage == nil {
+		t.Fatalf("expected coverage diagnostics")
+	}
+	if !got.Coverage.RawComplete || got.Coverage.RawDeletedEventCount != 0 {
+		t.Fatalf("expected RawComplete=true and RawDeletedEventCount=0: %#v", got.Coverage)
+	}
+	if !got.Coverage.PricingUnavailable || got.Coverage.PricingDegradedReason != "model_identity_mismatch" {
+		t.Fatalf("unexpected pricing degradation metadata: %#v", got.Coverage)
+	}
+	if got.Coverage.PricingAffectedFromMS != fromMS || got.Coverage.PricingAffectedToMS != fromMS+hour {
+		t.Fatalf("pricing affected window = [%d, %d), want [%d, %d)",
+			got.Coverage.PricingAffectedFromMS, got.Coverage.PricingAffectedToMS, fromMS, fromMS+hour)
+	}
+	if !reflect.DeepEqual(got.Coverage.PricingAffectedModels, []string{"gpt-5.6-sol", "gpt-5.6-sol-tw"}) {
+		t.Fatalf("pricing_affected_models = %#v", got.Coverage.PricingAffectedModels)
+	}
+	if !containsString(got.Coverage.FidelityLimitations, "pricing_metrics_unavailable") {
+		t.Fatalf("expected pricing_metrics_unavailable limitation: %#v", got.Coverage.FidelityLimitations)
+	}
+	if after := pricingCoverageCounts(t, sqlDB); after != before {
+		t.Fatalf("read path mutated database state: before=%v after=%v", before, after)
+	}
+}
+
+func TestAnalyticsDoesNotMaskContextCancelAsDegradedMode(t *testing.T) {
+	db, _, fromMS := modelIdentityMismatchFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := New(db, true).Analytics(ctx, Request{
+		FromMS: fromMS,
+		ToMS:   fromMS + time.Hour.Milliseconds(),
+		NowMS:  fromMS + time.Hour.Milliseconds(),
+		Include: Include{
+			Summary: true,
+		},
+	})
+	if !errors.Is(err, context.Canceled) || got.Summary != nil {
+		t.Fatalf("cancelled context must fail closed: summary=%#v err=%v", got.Summary, err)
 	}
 }
 
@@ -552,4 +735,551 @@ func pricingCoverageCounts(t *testing.T, db *sql.DB) [6]int64 {
 		t.Fatal(err)
 	}
 	return result
+}
+
+func modelIdentityMismatchFixture(t *testing.T) (*store.Store, *sql.DB, int64) {
+	t.Helper()
+	sqlDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := store.New(sqlDB)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	fromMS := time.Date(2026, time.July, 2, 1, 0, 0, 0, time.UTC).UnixMilli()
+	hour := time.Hour.Milliseconds()
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"gpt-5.6-sol": {Prompt: 2, Completion: 8},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	latency := int64(250)
+	prior := monitoringEvent("mismatch-prior", fromMS-hour+1_000, "gpt-5.6-sol", "a", "a", false, 100_000, 20, 0, 0, 100_020, &latency)
+	current := monitoringEvent("mismatch-current", fromMS+1_000, "gpt-5.6-sol", "a", "a", false, 120_000, 50, 0, 0, 120_050, &latency)
+	for _, evt := range []*usage.Event{&prior, &current} {
+		evt.Provider = "openai"
+		evt.AuthProviderSnapshot = "openai"
+		evt.AuthFileSnapshot = "coverage.json"
+		evt.APIKeyHash = "hash-1"
+	}
+	if _, err := db.InsertEvents(ctx, []usage.Event{prior, current}); err != nil {
+		t.Fatal(err)
+	}
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	return db, sqlDB, fromMS
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func TestMonitoringAnalyticsPrimaryDegradedWithHealthyComparison(t *testing.T) {
+	db, sqlDB, fromMS := modelIdentityMismatchFixture(t)
+	ctx := context.Background()
+	hour := time.Hour.Milliseconds()
+
+	if _, err := sqlDB.ExecContext(ctx, `
+		update usage_hourly_aggregate_v1
+		set model = 'gpt-5.6-sol-tw', billing_model = 'gpt-5.6-sol-tw'
+		where bucket_ms = ? and model = 'gpt-5.6-sol'
+	`, fromMS); err != nil {
+		t.Fatalf("corrupt primary aggregate model: %v", err)
+	}
+
+	resp, err := New(db, true).Analytics(ctx, Request{
+		FromMS:   fromMS,
+		ToMS:     fromMS + hour,
+		NowMS:    fromMS + hour,
+		TimeZone: "UTC",
+		Include: Include{
+			Summary:           true,
+			SummaryProfile:    "compact",
+			SummaryComparison: true,
+			Timeline:          true,
+			Granularity:       "hour",
+		},
+	})
+	if err != nil {
+		t.Fatalf("analytics with primary degraded and healthy comparison: %v", err)
+	}
+	if !resp.Coverage.PricingUnavailable {
+		t.Fatal("expected primary Coverage.PricingUnavailable=true")
+	}
+	if resp.Coverage.ComparisonPricingUnavailable {
+		t.Fatal("expected Coverage.ComparisonPricingUnavailable=false when comparison window is healthy")
+	}
+	if resp.Coverage.PricingDegradedReason != "model_identity_mismatch" {
+		t.Fatalf("PricingDegradedReason = %q, want model_identity_mismatch", resp.Coverage.PricingDegradedReason)
+	}
+	if resp.Summary == nil || resp.Summary.TotalCalls != 1 || resp.Summary.TotalCost != 0 {
+		t.Fatalf("unexpected primary summary: %#v", resp.Summary)
+	}
+	if resp.SummaryComparison == nil {
+		t.Fatal("expected SummaryComparison to remain populated when comparison window is healthy")
+	}
+	if resp.SummaryComparison.TotalCalls != 1 || resp.SummaryComparison.TotalCost != 0 {
+		t.Fatalf("unexpected SummaryComparison: %#v", resp.SummaryComparison)
+	}
+	if !containsString(resp.Coverage.FidelityLimitations, "pricing_metrics_unavailable") {
+		t.Fatalf("missing pricing_metrics_unavailable in FidelityLimitations: %#v", resp.Coverage.FidelityLimitations)
+	}
+	if containsString(resp.Coverage.FidelityLimitations, "comparison_pricing_unavailable") {
+		t.Fatalf("unexpected comparison_pricing_unavailable in FidelityLimitations: %#v", resp.Coverage.FidelityLimitations)
+	}
+}
+
+func TestMonitoringAnalyticsPrimaryDegradedWithComparisonDegraded(t *testing.T) {
+	db, sqlDB, fromMS := modelIdentityMismatchFixture(t)
+	ctx := context.Background()
+	hour := time.Hour.Milliseconds()
+
+	if _, err := sqlDB.ExecContext(ctx, `
+		update usage_hourly_aggregate_v1
+		set model = 'gpt-5.6-sol-tw', billing_model = 'gpt-5.6-sol-tw'
+		where model = 'gpt-5.6-sol'
+	`); err != nil {
+		t.Fatalf("corrupt primary and comparison aggregate model: %v", err)
+	}
+
+	resp, err := New(db, true).Analytics(ctx, Request{
+		FromMS:   fromMS,
+		ToMS:     fromMS + hour,
+		NowMS:    fromMS + hour,
+		TimeZone: "UTC",
+		Include: Include{
+			Summary:           true,
+			SummaryProfile:    "compact",
+			SummaryComparison: true,
+			Timeline:          true,
+			Granularity:       "hour",
+		},
+	})
+	if err != nil {
+		t.Fatalf("analytics with primary and comparison degraded: %v", err)
+	}
+	if !resp.Coverage.PricingUnavailable || !resp.Coverage.ComparisonPricingUnavailable {
+		t.Fatalf("expected both pricing flags unavailable: %#v", resp.Coverage)
+	}
+	if resp.Coverage.PricingDegradedReason != "model_identity_mismatch" {
+		t.Fatalf("PricingDegradedReason = %q, want model_identity_mismatch", resp.Coverage.PricingDegradedReason)
+	}
+	if resp.Coverage.ComparisonDegradedReason != "model_identity_mismatch" {
+		t.Fatalf("ComparisonDegradedReason = %q, want model_identity_mismatch", resp.Coverage.ComparisonDegradedReason)
+	}
+	if resp.SummaryComparison != nil {
+		t.Fatalf("expected SummaryComparison=nil when comparison window also degraded: %#v", resp.SummaryComparison)
+	}
+	if !containsString(resp.Coverage.FidelityLimitations, "pricing_metrics_unavailable") ||
+		!containsString(resp.Coverage.FidelityLimitations, "comparison_pricing_unavailable") {
+		t.Fatalf("unexpected FidelityLimitations: %#v", resp.Coverage.FidelityLimitations)
+	}
+}
+
+func TestMonitoringAnalyticsCanceledContextFailsClosed(t *testing.T) {
+	db, _, fromMS := modelIdentityMismatchFixture(t)
+	hour := time.Hour.Milliseconds()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := New(db, true).Analytics(canceledCtx, Request{
+		FromMS:   fromMS,
+		ToMS:     fromMS + hour,
+		NowMS:    fromMS + hour,
+		TimeZone: "UTC",
+		Include: Include{
+			Summary:           true,
+			SummaryProfile:    "compact",
+			SummaryComparison: true,
+			Timeline:          true,
+			Granularity:       "hour",
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Analytics(canceledCtx) err = %v, want errors.Is(..., context.Canceled)", err)
+	}
+}
+
+func TestAnalyticsPricingRollupQueryErrorOnArchivedClearingProjectionFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "corrupted column type scan error",
+			sql:  `update usage_pricing_hourly_rollups_v1 set failed = 'corrupt' where failed = 0`,
+		},
+		{
+			name: "broken column SQL error",
+			sql:  `alter table usage_pricing_hourly_rollups_v1 rename column input_tokens to unavailable_input_tokens`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, sqlDB, request, _ := pricingCoverageFixture(t)
+			ctx := context.Background()
+			if _, err := sqlDB.ExecContext(ctx, `update usage_monitoring_rollup_state set status = 'clearing' where rollup_name = 'projection_v1'`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqlDB.ExecContext(ctx, tc.sql); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := New(db, true).Analytics(ctx, request)
+			if err == nil || !errors.Is(err, store.ErrUsagePricingRecoveryFailed) || errors.Is(err, store.ErrUsagePricingCoverageIncomplete) {
+				t.Fatalf("expected ErrUsagePricingRecoveryFailed, got err=%v", err)
+			}
+			if got.Summary != nil || got.Coverage != nil {
+				t.Fatalf("pricing rollup query error must fail closed without degraded response: summary=%#v coverage=%#v", got.Summary, got.Coverage)
+			}
+		})
+	}
+}
+
+func TestAnalyticsStandaloneAPIKeyTimelineDegradesWhenPricingUnavailable(t *testing.T) {
+	db, sqlDB, fromMS := modelIdentityMismatchFixture(t)
+	ctx := context.Background()
+	hour := time.Hour.Milliseconds()
+
+	if _, err := sqlDB.ExecContext(
+		ctx,
+		`update usage_hourly_aggregate_v1 set model = 'gpt-5.6-sol-tw', billing_model = 'gpt-5.6-sol-tw' where bucket_ms = ?`,
+		fromMS,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	assertDegradedCoverage := func(t *testing.T, coverage *AnalyticsCoverage) {
+		t.Helper()
+		if coverage == nil {
+			t.Fatal("expected coverage to be populated when pricing degrades")
+		}
+		if !coverage.PricingUnavailable {
+			t.Fatalf("expected coverage.pricing_unavailable=true, got: %#v", coverage)
+		}
+		if coverage.PricingDegradedReason != "model_identity_mismatch" {
+			t.Fatalf("pricing_degraded_reason = %q, want model_identity_mismatch", coverage.PricingDegradedReason)
+		}
+		if coverage.PricingDegradedDetail == "" {
+			t.Fatalf("expected non-empty pricing_degraded_detail: %#v", coverage)
+		}
+		if coverage.PricingAffectedFromMS != fromMS || coverage.PricingAffectedToMS != fromMS+hour {
+			t.Fatalf("pricing affected range = [%d, %d), want [%d, %d)",
+				coverage.PricingAffectedFromMS, coverage.PricingAffectedToMS, fromMS, fromMS+hour)
+		}
+		if coverage.RawDeletedEventCount != 0 {
+			t.Fatalf("expected raw_deleted_event_count=0, got %d", coverage.RawDeletedEventCount)
+		}
+		if !containsString(coverage.FidelityLimitations, "pricing_metrics_unavailable") {
+			t.Fatalf("missing pricing_metrics_unavailable in limitations: %#v", coverage.FidelityLimitations)
+		}
+	}
+
+	t.Run("standalone api_key_timeline", func(t *testing.T) {
+		got, err := New(db, true).Analytics(ctx, Request{
+			FromMS:   fromMS,
+			ToMS:     fromMS + hour,
+			NowMS:    fromMS + hour,
+			TimeZone: "UTC",
+			Include: Include{
+				APIKeyTimeline: true,
+				Granularity:    "hour",
+			},
+		})
+		if err != nil {
+			t.Fatalf("standalone api_key_timeline degraded analytics failed: %v", err)
+		}
+		for _, point := range got.APIKeyTimeline {
+			if point.Cost != 0 {
+				t.Fatalf("expected zero cost on degraded api_key_timeline point: %#v", point)
+			}
+		}
+		assertDegradedCoverage(t, got.Coverage)
+	})
+
+	t.Run("standalone credential_timeline", func(t *testing.T) {
+		got, err := New(db, true).Analytics(ctx, Request{
+			FromMS:   fromMS,
+			ToMS:     fromMS + hour,
+			NowMS:    fromMS + hour,
+			TimeZone: "UTC",
+			Include: Include{
+				CredentialTimeline: true,
+				Granularity:        "hour",
+			},
+		})
+		if err != nil {
+			t.Fatalf("standalone credential_timeline degraded analytics failed: %v", err)
+		}
+		if len(got.CredentialTimeline) == 0 {
+			t.Fatal("expected non-empty credential_timeline")
+		}
+		for _, point := range got.CredentialTimeline {
+			if point.Calls <= 0 || point.Cost != 0 {
+				t.Fatalf("expected non-zero calls and zero cost on degraded credential_timeline point: %#v", point)
+			}
+		}
+		assertDegradedCoverage(t, got.Coverage)
+	})
+
+	t.Run("standalone heatmap", func(t *testing.T) {
+		got, err := New(db, true).Analytics(ctx, Request{
+			FromMS:   fromMS,
+			ToMS:     fromMS + hour,
+			NowMS:    fromMS + hour,
+			TimeZone: "UTC",
+			Include: Include{
+				Heatmap: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("standalone heatmap degraded analytics failed: %v", err)
+		}
+		if len(got.Heatmap) == 0 {
+			t.Fatal("expected non-empty heatmap")
+		}
+		for _, point := range got.Heatmap {
+			if point.Calls <= 0 || point.Cost != 0 {
+				t.Fatalf("expected non-zero calls and zero cost on degraded heatmap point: %#v", point)
+			}
+		}
+		assertDegradedCoverage(t, got.Coverage)
+	})
+
+	t.Run("standalone filter_options", func(t *testing.T) {
+		got, err := New(db, true).Analytics(ctx, Request{
+			FromMS:   fromMS,
+			ToMS:     fromMS + hour,
+			NowMS:    fromMS + hour,
+			TimeZone: "UTC",
+			Include: Include{
+				FilterOptions: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("standalone filter_options degraded analytics failed: %v", err)
+		}
+		if got.FilterOptions == nil || len(got.FilterOptions.ModelStats) == 0 {
+			t.Fatalf("expected populated filter_options, got: %#v", got.FilterOptions)
+		}
+		for _, row := range got.FilterOptions.ModelStats {
+			if row.Cost != 0 {
+				t.Fatalf("expected zero cost on degraded filter_options model stat: %#v", row)
+			}
+		}
+		for _, row := range got.FilterOptions.AccountStats {
+			if row.Cost != 0 {
+				t.Fatalf("expected zero cost on degraded filter_options account stat: %#v", row)
+			}
+		}
+		for _, row := range got.FilterOptions.ChannelShare {
+			if row.Cost != 0 {
+				t.Fatalf("expected zero cost on degraded filter_options channel share: %#v", row)
+			}
+		}
+		assertDegradedCoverage(t, got.Coverage)
+	})
+}
+
+func TestAnalyticsStandaloneIdentityStatsDegradeWhenArchivedPricingUnavailable(t *testing.T) {
+	db, sqlDB, request, _ := pricingCoverageFixture(t)
+	ctx := context.Background()
+
+	if _, err := sqlDB.ExecContext(ctx, `
+		delete from usage_pricing_hourly_rollups_v1;
+		update usage_monitoring_rollup_state set status = 'clearing' where rollup_name = 'projection_v1'
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := New(db, true).Analytics(ctx, Request{
+		FromMS:   request.FromMS,
+		ToMS:     request.ToMS,
+		NowMS:    request.NowMS,
+		TimeZone: "UTC",
+		Include: Include{
+			ProviderStats: true,
+			AccountStats:  true,
+			APIKeyStats:   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("standalone identity stats degraded analytics failed: %v", err)
+	}
+	if got.Coverage == nil || !got.Coverage.PricingUnavailable {
+		t.Fatalf("expected coverage.pricing_unavailable=true, got: %#v", got.Coverage)
+	}
+	if got.Coverage.PricingDegradedReason == "" || got.Coverage.PricingDegradedDetail == "" {
+		t.Fatalf("expected populated pricing diagnostic, got: %#v", got.Coverage)
+	}
+	if !containsString(got.Coverage.FidelityLimitations, "pricing_metrics_unavailable") {
+		t.Fatalf("missing pricing_metrics_unavailable in limitations: %#v", got.Coverage.FidelityLimitations)
+	}
+	if len(got.ProviderStats) == 0 || len(got.AccountStats) == 0 || len(got.APIKeyStats) == 0 {
+		t.Fatalf("expected non-empty identity stats: providers=%d accounts=%d apiKeys=%d",
+			len(got.ProviderStats), len(got.AccountStats), len(got.APIKeyStats))
+	}
+	for _, row := range got.ProviderStats {
+		if row.Calls <= 0 || row.Cost != 0 {
+			t.Fatalf("expected zero cost on degraded provider stat: %#v", row)
+		}
+		for _, modelRow := range row.Models {
+			if modelRow.Cost != 0 {
+				t.Fatalf("expected zero cost on degraded provider model stat: %#v", modelRow)
+			}
+		}
+	}
+	for _, row := range got.AccountStats {
+		if row.Calls <= 0 || row.Cost != 0 {
+			t.Fatalf("expected zero cost on degraded account stat: %#v", row)
+		}
+		for _, modelRow := range row.Models {
+			if modelRow.Cost != 0 {
+				t.Fatalf("expected zero cost on degraded account model stat: %#v", modelRow)
+			}
+		}
+	}
+	for _, row := range got.APIKeyStats {
+		if row.Calls <= 0 || row.Cost != 0 {
+			t.Fatalf("expected zero cost on degraded api key stat: %#v", row)
+		}
+		for _, modelRow := range row.Models {
+			if modelRow.Cost != 0 {
+				t.Fatalf("expected zero cost on degraded api key model stat: %#v", modelRow)
+			}
+		}
+		for _, ctxRow := range row.Contexts {
+			if ctxRow.Cost != 0 {
+				t.Fatalf("expected zero cost on degraded api key context stat: %#v", ctxRow)
+			}
+		}
+	}
+}
+
+func TestAnalyticsStandaloneSubHourTimezoneTimelineAndAnomaliesDegradeWithoutCostSpike(t *testing.T) {
+	sqlDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := store.New(sqlDB)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+
+	fromMS := time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	hour := time.Hour.Milliseconds()
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"tiered":  {Prompt: 1, Completion: 2},
+		"service": {Prompt: 4, Completion: 8},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	latency := int64(200)
+	events := []usage.Event{
+		monitoringEvent("kolkata-archived-0", fromMS+1_000, "tiered", "a", "a", false, 100_000, 100, 0, 0, 100_100, &latency),
+		monitoringEvent("kolkata-archived-1", fromMS+hour+1_000, "tiered", "a", "a", false, 100_000, 100, 0, 0, 100_100, &latency),
+		monitoringEvent("kolkata-live-low", fromMS+2*hour+1_000, "tiered", "a", "a", false, 10_000, 10, 0, 0, 10_010, &latency),
+		monitoringEvent("kolkata-live-high", fromMS+3*hour+1_000, "service", "b", "b", false, 500_000, 100, 0, 0, 500_100, &latency),
+	}
+	for index := range events {
+		events[index].AuthFileSnapshot = "coverage.json"
+		events[index].Provider = "openai"
+		events[index].AuthProviderSnapshot = "openai"
+	}
+	if _, err := db.InsertEvents(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	archiveMonitoringEventsThrough(t, ctx, db, fromMS+2*hour)
+
+	req := Request{
+		FromMS:   fromMS,
+		ToMS:     fromMS + 4*hour,
+		NowMS:    fromMS + 4*hour,
+		TimeZone: "Asia/Kolkata",
+		Include: Include{
+			Timeline:      true,
+			AnomalyPoints: true,
+			Granularity:   "hour",
+		},
+	}
+
+	// Baseline check: with healthy pricing, the live bucket jump emits a cost_spike anomaly.
+	healthy, err := New(db, true).Analytics(ctx, req)
+	if err != nil {
+		t.Fatalf("healthy Asia/Kolkata analytics failed: %v", err)
+	}
+	sawHealthyCostSpike := false
+	for _, anomaly := range healthy.AnomalyPoints {
+		if containsString(anomaly.MetricKeys, "cost_spike") {
+			sawHealthyCostSpike = true
+			break
+		}
+	}
+	if !sawHealthyCostSpike {
+		t.Fatalf("expected healthy baseline to emit cost_spike so degradation is meaningfully tested: timeline=%#v anomalies=%#v",
+			healthy.Timeline, healthy.AnomalyPoints)
+	}
+
+	// Degrade archived pricing coverage.
+	if _, err := sqlDB.ExecContext(ctx, `
+		delete from usage_pricing_hourly_rollups_v1;
+		update usage_monitoring_rollup_state set status = 'clearing' where rollup_name = 'projection_v1'
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := New(db, true).Analytics(ctx, req)
+	if err != nil {
+		t.Fatalf("degraded Asia/Kolkata analytics failed: %v", err)
+	}
+	if got.Coverage == nil || !got.Coverage.PricingUnavailable {
+		t.Fatalf("expected coverage.pricing_unavailable=true, got: %#v", got.Coverage)
+	}
+	if got.Coverage.PricingDegradedReason == "" {
+		t.Fatalf("expected non-empty pricing_degraded_reason: %#v", got.Coverage)
+	}
+	if !containsString(got.Coverage.FidelityLimitations, "pricing_metrics_unavailable") {
+		t.Fatalf("missing pricing_metrics_unavailable in limitations: %#v", got.Coverage.FidelityLimitations)
+	}
+	if len(got.Timeline) < 2 {
+		t.Fatalf("expected at least 2 live timeline buckets, got %d: %#v", len(got.Timeline), got.Timeline)
+	}
+	for _, point := range got.Timeline {
+		if point.Cost != 0 {
+			t.Fatalf("expected zero timeline cost on degraded Asia/Kolkata window: %#v", point)
+		}
+	}
+	for _, anomaly := range got.AnomalyPoints {
+		if containsString(anomaly.MetricKeys, "cost_spike") {
+			t.Fatalf("degraded pricing must not emit cost_spike anomaly: %#v", anomaly)
+		}
+	}
+}
+
+func TestAnalyticsStandaloneAccountStatsRetainedEdgeIncompleteFailsClosed(t *testing.T) {
+	db, sqlDB, request, _ := pricingCoverageFixture(t)
+	ctx := context.Background()
+
+	// Shift start into the middle of an archived hour so LeftEdgeDeleted=true requires projection_v1.
+	if _, err := sqlDB.ExecContext(ctx, `delete from usage_monitoring_event_projection_v1 where event_id not in (select id from usage_events)`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := New(db, true).Analytics(ctx, Request{
+		FromMS:   request.FromMS + 500,
+		ToMS:     request.ToMS,
+		NowMS:    request.NowMS,
+		TimeZone: "UTC",
+		Include: Include{
+			AccountStats: true,
+		},
+	})
+	if !errors.Is(err, store.ErrUsagePricingCoverageIncomplete) {
+		t.Fatalf("expected ErrUsagePricingCoverageIncomplete on retained_edge_incomplete, got err=%v", err)
+	}
+	if got.AccountStats != nil || got.Coverage != nil {
+		t.Fatalf("retained_edge_incomplete must fail closed without degradation: accounts=%#v coverage=%#v", got.AccountStats, got.Coverage)
+	}
 }
