@@ -75,11 +75,19 @@ func VerifyRetainedPricingRebuildSourceTx(ctx context.Context, tx *sql.Tx) error
 	if err != nil || len(deletedRuns) == 0 {
 		return err
 	}
+	_, err = verifyRetainedPricingRebuildSourceForRunsTx(ctx, tx, deletedRuns)
+	return err
+}
+
+func verifyRetainedPricingRebuildSourceForRunsTx(ctx context.Context, tx *sql.Tx, deletedRuns []string) (int64, error) {
 	coverageID, err := validateRetainedProjectionCoverageTx(ctx, tx)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return verifyRetainedPricingRebuildRunsTx(ctx, tx, deletedRuns, coverageID)
+	if err := verifyRetainedPricingRebuildRunsTx(ctx, tx, deletedRuns, coverageID); err != nil {
+		return 0, err
+	}
+	return coverageID, nil
 }
 
 // retainedPricingRebuildBatchSource pushes the narrow batch ID range directly
