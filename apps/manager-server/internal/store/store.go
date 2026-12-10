@@ -66,6 +66,12 @@ type DataMigrationBatchResult = datamigration.BatchResult
 
 var DefaultCodexInspectionConfig = model.DefaultCodexInspectionConfig
 var NormalizeCodexInspectionConfig = model.NormalizeCodexInspectionConfig
+var (
+	ErrUsageHourlyIdentityRepairInvalidRequest    = usageaggregate.ErrHourlyIdentityRepairInvalidRequest
+	ErrUsageHourlyIdentityRepairSourceIncomplete  = usageaggregate.ErrHourlyIdentityRepairSourceIncomplete
+	ErrUsageHourlyIdentityRepairNotReady          = usageaggregate.ErrHourlyIdentityRepairNotReady
+	ErrUsageHourlyIdentityRepairMaintenanceLocked = usageaggregate.ErrHourlyIdentityRepairMaintenanceLocked
+)
 
 // Aggregation result types re-exported for service-layer consumers.
 type Aggregate = usageevent.Aggregate
@@ -80,6 +86,7 @@ type FilterOptionValues = usageevent.FilterOptionValues
 type FilterSelectorValues = usageevent.FilterSelectorValues
 type HeatmapPoint = usageevent.HeatmapPoint
 type ChannelModelStat = usageevent.ChannelModelStat
+type ChannelProviderModelStat = usageevent.ChannelProviderModelStat
 type FailureSourceStat = usageevent.FailureSourceStat
 type AccountModelStat = usageevent.AccountModelStat
 type CredentialModelStat = usageevent.CredentialModelStat
@@ -87,6 +94,7 @@ type CredentialTimelinePoint = usageevent.CredentialTimelinePoint
 type APIKeyTimelinePoint = usageevent.APIKeyTimelinePoint
 type APIKeyModelStat = usageevent.APIKeyModelStat
 type TaskBucket = usageevent.TaskBucket
+type TaskBucketSummary = usageevent.TaskBucketSummary
 type EventPageItem = usageevent.EventPageItem
 type EventsPage = usageevent.EventsPage
 type HeaderSnapshot = usageevent.HeaderSnapshot
@@ -102,6 +110,9 @@ type UsageHourlyAggregateState = usageaggregate.State
 type UsageHourlyAggregateCatchUpResult = usageaggregate.CatchUpResult
 type UsageHourlyAggregateFilter = usageaggregate.Filter
 type UsageHourlyAggregateRow = usageaggregate.Row
+type UsageHourlyIdentityRepairOptions = usageaggregate.HourlyIdentityRepairOptions
+type UsageHourlyIdentityRepairBucketResult = usageaggregate.HourlyIdentityRepairBucketResult
+type UsageHourlyIdentityRepairResult = usageaggregate.HourlyIdentityRepairResult
 type UsagePricingState = usagepricing.State
 type UsagePricingCatchUpResult = usagepricing.CatchUpResult
 type UsagePricingHourlyFilter = usagepricing.HourlyFilter
@@ -130,6 +141,7 @@ type UsageHourlyPricingSnapshot struct {
 	PricingState       UsagePricingState
 	PricingAvailable   bool
 	Prices             map[string]ModelPrice
+	CoverageDiagnostic UsagePricingCoverageDiagnostic
 }
 
 type UsagePricingAccountSnapshot struct {
@@ -522,6 +534,13 @@ func (s *Store) UsageHourlyAggregateRows(ctx context.Context, filter UsageHourly
 	return s.UsageAggregates.LoadRows(ctx, filter)
 }
 
+func (s *Store) RepairUsageHourlyAggregateIdentity(
+	ctx context.Context,
+	options UsageHourlyIdentityRepairOptions,
+) (UsageHourlyIdentityRepairResult, error) {
+	return s.UsageAggregates.RepairHourlyIdentity(ctx, options)
+}
+
 func (s *Store) ActiveUsageArchiveRun(ctx context.Context) (UsageArchiveRun, bool, error) {
 	return s.UsageArchives.ActiveRun(ctx)
 }
@@ -663,7 +682,13 @@ func (s *Store) LoadUsageHourlyPricingSnapshot(
 			toMS := min((aggregateFilter.FromMS/hourMS+1)*hourMS, aggregateFilter.ToMS)
 			if err := usageprojection.VerifyRetainedEdgeTx(ctx, tx, aggregateFilter.FromMS, toMS); err != nil {
 				if errors.Is(err, usageprojection.ErrRetainedCoverageIncomplete) {
-					return UsageHourlyPricingSnapshot{}, fmt.Errorf("%w: %v", ErrUsagePricingCoverageIncomplete, err)
+					return UsageHourlyPricingSnapshot{
+						CoverageDiagnostic: UsagePricingCoverageDiagnostic{
+							Reason:         "retained_edge_incomplete",
+							AffectedFromMS: aggregateFilter.FromMS,
+							AffectedToMS:   toMS,
+						},
+					}, fmt.Errorf("%w: %v", ErrUsagePricingCoverageIncomplete, err)
 				}
 				return UsageHourlyPricingSnapshot{}, err
 			}
@@ -672,7 +697,13 @@ func (s *Store) LoadUsageHourlyPricingSnapshot(
 			fromMS := max(aggregateFilter.ToMS/hourMS*hourMS, aggregateFilter.FromMS)
 			if err := usageprojection.VerifyRetainedEdgeTx(ctx, tx, fromMS, aggregateFilter.ToMS); err != nil {
 				if errors.Is(err, usageprojection.ErrRetainedCoverageIncomplete) {
-					return UsageHourlyPricingSnapshot{}, fmt.Errorf("%w: %v", ErrUsagePricingCoverageIncomplete, err)
+					return UsageHourlyPricingSnapshot{
+						CoverageDiagnostic: UsagePricingCoverageDiagnostic{
+							Reason:         "retained_edge_incomplete",
+							AffectedFromMS: fromMS,
+							AffectedToMS:   aggregateFilter.ToMS,
+						},
+					}, fmt.Errorf("%w: %v", ErrUsagePricingCoverageIncomplete, err)
 				}
 				return UsageHourlyPricingSnapshot{}, err
 			}
@@ -684,20 +715,43 @@ func (s *Store) LoadUsageHourlyPricingSnapshot(
 		return UsageHourlyPricingSnapshot{}, err
 	}
 	pricingRows, pricingState, pricingAvailable, pricingErr := s.UsagePricing.LoadHourlyRowsTx(ctx, tx, pricingFilter)
-	if aggregateAvailable && (pricingErr != nil || !pricingAvailable || !hourlyPricingCoverageMatches(aggregateRows, pricingRows)) {
-		pricingRows, err = s.UsagePricing.LoadHourlyRowsFromEventsTx(ctx, tx, pricingFilter)
-		if err != nil {
-			if errors.Is(err, ErrUsagePricingCoverageIncomplete) {
-				return UsageHourlyPricingSnapshot{}, err
-			}
-			return UsageHourlyPricingSnapshot{}, fmt.Errorf("%w: retained event query: %w", ErrUsagePricingRecoveryFailed, err)
+	if pricingErr != nil {
+		if aggregateAvailable {
+			return UsageHourlyPricingSnapshot{}, fmt.Errorf("%w: pricing hourly rollup query: %w", ErrUsagePricingRecoveryFailed, pricingErr)
 		}
-		if !hourlyPricingCoverageMatches(aggregateRows, pricingRows) {
-			return UsageHourlyPricingSnapshot{}, ErrUsagePricingCoverageIncomplete
-		}
-		pricingAvailable = true
-	} else if pricingErr != nil {
 		return UsageHourlyPricingSnapshot{}, pricingErr
+	}
+	if aggregateAvailable && (!pricingAvailable || !hourlyPricingCoverageMatches(aggregateRows, pricingRows)) {
+		recoveredRows, recoverErr := s.UsagePricing.LoadHourlyRowsFromEventsTx(ctx, tx, pricingFilter)
+		if recoverErr != nil {
+			if errors.Is(recoverErr, ErrUsagePricingCoverageIncomplete) {
+				return UsageHourlyPricingSnapshot{
+					AggregateRows:      aggregateRows,
+					AggregateState:     aggregateState,
+					AggregateAvailable: aggregateAvailable,
+					PricingState:       pricingState,
+					PricingAvailable:   false,
+					CoverageDiagnostic: diagnoseHourlyPricingCoverage(aggregateRows, nil),
+				}, recoverErr
+			}
+			return UsageHourlyPricingSnapshot{}, fmt.Errorf("%w: retained event query: %w", ErrUsagePricingRecoveryFailed, recoverErr)
+		}
+		if !hourlyPricingCoverageMatches(aggregateRows, recoveredRows) {
+			diagnosticRows := recoveredRows
+			if len(diagnosticRows) == 0 && pricingAvailable && len(pricingRows) > 0 {
+				diagnosticRows = pricingRows
+			}
+			return UsageHourlyPricingSnapshot{
+				AggregateRows:      aggregateRows,
+				AggregateState:     aggregateState,
+				AggregateAvailable: aggregateAvailable,
+				PricingState:       pricingState,
+				PricingAvailable:   false,
+				CoverageDiagnostic: diagnoseHourlyPricingCoverage(aggregateRows, diagnosticRows),
+			}, ErrUsagePricingCoverageIncomplete
+		}
+		pricingRows = recoveredRows
+		pricingAvailable = true
 	}
 	prices, err := s.ModelPrices.LoadAllTx(ctx, tx)
 	if err != nil {
@@ -985,6 +1039,10 @@ func (s *Store) ChannelModelStatsWithFilter(ctx context.Context, filter Analytic
 	return s.UsageEvents.ChannelModelStatsWithFilter(ctx, filter)
 }
 
+func (s *Store) ChannelProviderModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]ChannelProviderModelStat, error) {
+	return s.UsageEvents.ChannelProviderModelStatsWithFilter(ctx, filter)
+}
+
 func (s *Store) FailureSourcesWithFilter(ctx context.Context, filter AnalyticsFilter) ([]FailureSourceStat, error) {
 	return s.UsageEvents.FailureSourcesWithFilter(ctx, filter)
 }
@@ -1015,6 +1073,10 @@ func (s *Store) APIKeyModelStatsWithFilter(ctx context.Context, filter Analytics
 
 func (s *Store) TaskBucketsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]TaskBucket, error) {
 	return s.UsageEvents.TaskBucketsWithFilter(ctx, filter)
+}
+
+func (s *Store) SummarizeTaskBucketsWithFilter(ctx context.Context, filter AnalyticsFilter) (TaskBucketSummary, error) {
+	return s.UsageEvents.SummarizeTaskBucketsWithFilter(ctx, filter)
 }
 
 func (s *Store) RecentFailuresWithFilter(ctx context.Context, filter AnalyticsFilter, limit int) ([]RecentFailure, error) {

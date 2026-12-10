@@ -80,6 +80,15 @@ describe('release dispatch authorization', () => {
     ).toThrow('expected successful dry-run');
   });
 
+  it('rejects any other repository before making an API request', async () => {
+    const { calls, fetchImpl } = makeFetch();
+    await expect(authorizeReleaseDispatch({
+      mode: 'dry-run', releaseTag, releaseSha, repository: 'other/cpamp',
+      token: 'token', fetchImpl,
+    })).rejects.toThrow('Unexpected repository');
+    expect(calls).toHaveLength(0);
+  });
+
   it('keeps dry-run read-only and requires the target tag to be absent', async () => {
     const { fetchImpl } = makeFetch();
     await expect(

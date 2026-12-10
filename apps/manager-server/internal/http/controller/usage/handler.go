@@ -23,6 +23,7 @@ const maxUsageArchiveRequestBytes int64 = 64 * 1024
 const usageImportSessionsPath = "/v0/management/usage/import-sessions"
 const usageArchivesPath = "/v0/management/usage/archives"
 const usageMaintenancePath = "/v0/management/usage/maintenance"
+const usageMaintenanceRepairHourlyIdentityPath = "/v0/management/usage/maintenance/repair-hourly-identity"
 
 type Handler struct {
 	App *app.Context
@@ -34,24 +35,29 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		if !middleware.AuthorizeAdmin(w, r, h.App.AdminAuthService) {
 			return
 		}
-		if cleanPath != usageMaintenancePath {
+		switch cleanPath {
+		case usageMaintenancePath:
+			switch r.Method {
+			case http.MethodHead:
+				w.WriteHeader(http.StatusNoContent)
+			case http.MethodGet:
+				status, err := h.App.UsageService.MaintenanceStatus(r.Context())
+				if err != nil {
+					writeArchiveError(w, err)
+					return
+				}
+				response.JSON(w, http.StatusOK, status)
+			default:
+				response.MethodNotAllowed(w)
+			}
+			return
+		case usageMaintenanceRepairHourlyIdentityPath:
+			h.handleRepairHourlyIdentity(w, r)
+			return
+		default:
 			http.NotFound(w, r)
 			return
 		}
-		switch r.Method {
-		case http.MethodHead:
-			w.WriteHeader(http.StatusNoContent)
-		case http.MethodGet:
-			status, err := h.App.UsageService.MaintenanceStatus(r.Context())
-			if err != nil {
-				writeArchiveError(w, err)
-				return
-			}
-			response.JSON(w, http.StatusOK, status)
-		default:
-			response.MethodNotAllowed(w)
-		}
-		return
 	}
 	if strings.HasPrefix(cleanPath, usageArchivesPath) {
 		if !middleware.AuthorizeAdmin(w, r, h.App.AdminAuthService) {
@@ -105,6 +111,137 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 
 type archiveCutoffRequest struct {
 	CutoffTimestampMS int64 `json:"cutoff_timestamp_ms"`
+}
+
+type repairHourlyIdentityRequest struct {
+	DryRun     *bool  `json:"dry_run"`
+	FromMS     *int64 `json:"from_ms"`
+	ToMS       *int64 `json:"to_ms"`
+	MaxBuckets *int   `json:"max_buckets"`
+}
+
+func (h *Handler) handleRepairHourlyIdentity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		response.MethodNotAllowed(w)
+		return
+	}
+	options, err := decodeRepairHourlyIdentityRequest(w, r)
+	if err != nil {
+		writeHourlyIdentityRepairRequestError(w, err)
+		return
+	}
+	result, err := h.App.UsageService.RepairHourlyIdentity(r.Context(), options)
+	if err != nil {
+		writeHourlyIdentityRepairError(w, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, result)
+}
+
+func decodeRepairHourlyIdentityRequest(w http.ResponseWriter, r *http.Request) (usagesvc.HourlyIdentityRepairOptions, error) {
+	options := usagesvc.HourlyIdentityRepairOptions{DryRun: true}
+	if r.Body == nil {
+		return options, nil
+	}
+	if r.ContentLength > maxUsageArchiveRequestBytes {
+		return usagesvc.HourlyIdentityRepairOptions{}, &http.MaxBytesError{Limit: maxUsageArchiveRequestBytes}
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUsageArchiveRequestBytes))
+	if err != nil {
+		return usagesvc.HourlyIdentityRepairOptions{}, err
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return options, nil
+	}
+	if trimmed[0] != '{' {
+		return usagesvc.HourlyIdentityRepairOptions{}, errors.New("request body must be a JSON object")
+	}
+	var req repairHourlyIdentityRequest
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		return usagesvc.HourlyIdentityRepairOptions{}, err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return usagesvc.HourlyIdentityRepairOptions{}, errors.New("request contains multiple JSON values")
+		}
+		return usagesvc.HourlyIdentityRepairOptions{}, err
+	}
+	if req.DryRun != nil {
+		options.DryRun = *req.DryRun
+	}
+	if req.FromMS != nil {
+		if *req.FromMS < 0 {
+			return usagesvc.HourlyIdentityRepairOptions{}, errors.New("from_ms must be non-negative")
+		}
+		options.FromMS = *req.FromMS
+	}
+	if req.ToMS != nil {
+		if *req.ToMS <= 0 {
+			return usagesvc.HourlyIdentityRepairOptions{}, errors.New("to_ms must be positive")
+		}
+		options.ToMS = *req.ToMS
+	}
+	if req.FromMS != nil && req.ToMS != nil && options.FromMS >= options.ToMS {
+		return usagesvc.HourlyIdentityRepairOptions{}, errors.New("from_ms must be less than to_ms")
+	}
+	if req.MaxBuckets != nil {
+		if *req.MaxBuckets <= 0 {
+			return usagesvc.HourlyIdentityRepairOptions{}, errors.New("max_buckets must be positive")
+		}
+		options.MaxBuckets = *req.MaxBuckets
+	}
+	return options, nil
+}
+
+func writeHourlyIdentityRepairRequestError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	code := "usage_hourly_identity_repair_invalid_request"
+	message := "invalid usage hourly identity repair request"
+	var maxBytesError *http.MaxBytesError
+	if errors.As(err, &maxBytesError) {
+		status = http.StatusRequestEntityTooLarge
+		code = "usage_hourly_identity_repair_request_too_large"
+		message = "usage hourly identity repair request is too large"
+	}
+	log.Printf("usage hourly identity repair request rejected: %v", err)
+	response.JSON(w, status, map[string]any{
+		"error": message,
+		"code":  code,
+	})
+}
+
+func writeHourlyIdentityRepairError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	code := "usage_hourly_identity_repair_failed"
+	message := "usage hourly identity repair failed"
+	switch {
+	case errors.Is(err, usagesvc.ErrHourlyIdentityRepairInvalidRequest):
+		status = http.StatusBadRequest
+		code = "usage_hourly_identity_repair_invalid_request"
+		message = "invalid usage hourly identity repair request"
+	case errors.Is(err, usagesvc.ErrHourlyIdentityRepairSourceIncomplete):
+		status = http.StatusConflict
+		code = "usage_hourly_identity_repair_source_incomplete"
+		message = "usage hourly identity repair source is incomplete"
+	case errors.Is(err, usagesvc.ErrHourlyIdentityRepairNotReady):
+		status = http.StatusConflict
+		code = "usage_hourly_identity_repair_not_ready"
+		message = "usage hourly identity repair rollups are not ready"
+	case errors.Is(err, usagesvc.ErrHourlyIdentityRepairMaintenanceLocked),
+		errors.Is(err, usagesvc.ErrArchiveMaintenanceLocked):
+		status = http.StatusConflict
+		code = "usage_hourly_identity_repair_maintenance_locked"
+		message = "usage maintenance is already active"
+	}
+	log.Printf("usage hourly identity repair API request failed: %v", err)
+	response.JSON(w, status, map[string]any{
+		"error": message,
+		"code":  code,
+	})
 }
 
 func (h *Handler) handleArchive(w http.ResponseWriter, r *http.Request) {

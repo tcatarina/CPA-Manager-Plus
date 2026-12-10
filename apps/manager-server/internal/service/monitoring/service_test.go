@@ -19,6 +19,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	monitoringrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	usageservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usagehourly"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -1704,6 +1705,790 @@ func TestChannelModelStatsFromAccountStatsMatchesRawAggregation(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].AuthProviderSnapshot != "a-snapshot" {
 		t.Fatalf("explicit provider snapshot should win channel metadata: %#v", got)
+	}
+}
+
+func TestAnalyticsProviderStatsSeparatesMultiProviderAPIKeyModels(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	nowMS := time.Now().UTC().Truncate(time.Hour).UnixMilli()
+	fromMS := nowMS - 3*24*60*60*1000
+	toMS := nowMS + 60*60*1000
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"gemini":     {Prompt: 1_000_000},
+		"gpt6-astra": {Prompt: 1_000_000},
+	}); err != nil {
+		t.Fatalf("save model prices: %v", err)
+	}
+
+	agLatency := int64(120)
+	cxLatency := int64(240)
+	sharedKeyHash := testCanonicalHash("shared-multi-provider-key")
+
+	agEvent := monitoringEvent("mp-ag-1", fromMS+1_000, "gemini", "auth-ag", "src-ag", false, 1, 0, 0, 0, 1, &agLatency)
+	agEvent.APIKeyHash = sharedKeyHash
+	agEvent.Provider = "antigravity"
+	agEvent.AuthProviderSnapshot = "antigravity"
+	agEvent.AccountSnapshot = "ag@example.com"
+
+	cxEvent := monitoringEvent("mp-cx-1", fromMS+2_000, "gpt6-astra", "auth-cx", "src-cx", false, 9, 0, 0, 0, 9, &cxLatency)
+	cxEvent.APIKeyHash = sharedKeyHash
+	cxEvent.Provider = "codex"
+	cxEvent.AuthProviderSnapshot = "codex"
+	cxEvent.AccountSnapshot = "cx@example.com"
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{agEvent, cxEvent}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	assertProviderSeparation := func(stage string, resp Response) {
+		t.Helper()
+		if len(resp.APIKeyStats) != 1 {
+			t.Fatalf("%s api_key_stats = %#v, want 1 combined key row", stage, resp.APIKeyStats)
+		}
+		if resp.APIKeyStats[0].Cost != 10 || len(resp.APIKeyStats[0].Models) != 2 {
+			t.Fatalf("%s api_key_stats[0] = %#v, want cost 10 with 2 models", stage, resp.APIKeyStats[0])
+		}
+		if len(resp.ProviderStats) != 2 {
+			t.Fatalf("%s provider_stats = %#v, want 2 providers", stage, resp.ProviderStats)
+		}
+		byProvider := make(map[string]ProviderStatRow, len(resp.ProviderStats))
+		for _, row := range resp.ProviderStats {
+			byProvider[row.Provider] = row
+		}
+		agRow, ok := byProvider["antigravity"]
+		if !ok || len(agRow.Models) != 1 || agRow.Models[0].Model != "gemini" || agRow.Cost != 1 {
+			t.Fatalf("%s antigravity provider_stats = %#v", stage, agRow)
+		}
+		cxRow, ok := byProvider["codex"]
+		if !ok || len(cxRow.Models) != 1 || cxRow.Models[0].Model != "gpt6-astra" || cxRow.Cost != 9 {
+			t.Fatalf("%s codex provider_stats = %#v", stage, cxRow)
+		}
+	}
+
+	rawSvc := New(db, false)
+	rawSvc.monitoringReader = nil
+	rawResp, err := rawSvc.Analytics(ctx, Request{
+		FromMS: fromMS,
+		ToMS:   toMS,
+		Include: Include{
+			ChannelShare:  true,
+			ProviderStats: true,
+			APIKeyStats:   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("raw analytics: %v", err)
+	}
+	assertProviderSeparation("raw", rawResp)
+
+	channelShareOnlyResp, err := rawSvc.Analytics(ctx, Request{
+		FromMS: fromMS,
+		ToMS:   toMS,
+		Include: Include{
+			ChannelShare: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("channel_share only analytics: %v", err)
+	}
+	if !reflect.DeepEqual(channelShareOnlyResp.ProviderStats, rawResp.ProviderStats) {
+		t.Fatalf("channel_share-implied provider_stats mismatch: got=%#v want=%#v", channelShareOnlyResp.ProviderStats, rawResp.ProviderStats)
+	}
+
+	providerOnlyResp, err := rawSvc.Analytics(ctx, Request{
+		FromMS: fromMS,
+		ToMS:   toMS,
+		Include: Include{
+			ProviderStats: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("provider_stats only analytics: %v", err)
+	}
+	if len(providerOnlyResp.ChannelShare) != 0 {
+		t.Fatalf("provider_stats-only should omit channel_share, got=%#v", providerOnlyResp.ChannelShare)
+	}
+	if !reflect.DeepEqual(providerOnlyResp.ProviderStats, rawResp.ProviderStats) {
+		t.Fatalf("provider_stats-only mismatch: got=%#v want=%#v", providerOnlyResp.ProviderStats, rawResp.ProviderStats)
+	}
+
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	svc := New(db)
+	if _, available := svc.monitoringReader.AccountStats(ctx, store.AnalyticsFilter{FromMS: fromMS, ToMS: toMS, IncludeFailed: true}); !available {
+		t.Fatalf("expected derived monitoring AccountStats reader to be available after rollup catch-up")
+	}
+	derivedResp, err := svc.Analytics(ctx, Request{
+		FromMS: fromMS,
+		ToMS:   toMS,
+		Include: Include{
+			ChannelShare:  true,
+			ProviderStats: true,
+			APIKeyStats:   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("derived analytics: %v", err)
+	}
+	assertProviderSeparation("derived", derivedResp)
+	if !reflect.DeepEqual(derivedResp.ProviderStats, rawResp.ProviderStats) {
+		t.Fatalf("derived vs raw provider_stats mismatch\nderived=%#v\nraw=%#v", derivedResp.ProviderStats, rawResp.ProviderStats)
+	}
+}
+
+func TestAnalyticsProviderStatsPreservesSameModelEmptyAuthIndexAndWeightedLatency(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	nowMS := time.Now().UTC().Truncate(time.Hour).UnixMilli()
+	fromMS := nowMS - 3*24*60*60*1000
+	toMS := nowMS + 60*60*1000
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"shared-model": {Prompt: 1_000_000},
+		"alpha-model":  {Prompt: 1_000_000},
+		"zeta-model":   {Prompt: 1_000_000},
+		"aa-tie-model": {Prompt: 1_000_000},
+		"zz-tie-model": {Prompt: 1_000_000},
+	}); err != nil {
+		t.Fatalf("save model prices: %v", err)
+	}
+
+	lat100 := int64(100)
+	lat300 := int64(300)
+	lat500 := int64(500)
+
+	// Empty auth_index across two different providers calling the SAME model must stay separated.
+	agEmptyAuth := monitoringEvent("empty-auth-ag", fromMS+1_000, "shared-model", "", "src-empty-ag", false, 2, 0, 0, 0, 2, &lat100)
+	agEmptyAuth.Provider = "antigravity"
+	agEmptyAuth.AuthProviderSnapshot = "antigravity"
+	agEmptyAuth.CacheReadTokens = 2
+
+	cxEmptyAuth := monitoringEvent("empty-auth-cx", fromMS+2_000, "shared-model", "", "src-empty-cx", false, 3, 0, 0, 0, 3, &lat300)
+	cxEmptyAuth.Provider = "codex"
+	cxEmptyAuth.AuthProviderSnapshot = "codex"
+
+	// Same provider across two channels + historical provider fallback when auth_provider_snapshot is empty:
+	agChan1a := monitoringEvent("ag-ch1-a", fromMS+3_000, "alpha-model", "auth-ag-1", "src-ag-1", false, 5, 0, 0, 0, 5, &lat100)
+	agChan1a.Provider = "antigravity"
+	agChan1a.AuthProviderSnapshot = ""
+	agChan1b := monitoringEvent("ag-ch1-b", fromMS+4_000, "alpha-model", "auth-ag-1", "src-ag-1", false, 5, 0, 0, 0, 5, &lat100)
+	agChan1b.Provider = "antigravity"
+	agChan1b.AuthProviderSnapshot = "antigravity"
+	agChan1c := monitoringEvent("ag-ch2", fromMS+5_000, "zeta-model", "auth-ag-2", "src-ag-2", false, 10, 0, 0, 0, 10, &lat100)
+	agChan1c.Provider = "antigravity"
+	agChan1c.AuthProviderSnapshot = "antigravity"
+
+	// Codex: 3 calls @ 100ms + 1 call @ 300ms => sample-weighted average 150ms, plus tie-break models (cost=1, calls=1).
+	cxChan1a := monitoringEvent("cx-ch1-a", fromMS+6_000, "zz-tie-model", "auth-cx-1", "src-cx-1", false, 1, 0, 0, 0, 1, &lat100)
+	cxChan1a.Provider = "codex"
+	cxChan1a.AuthProviderSnapshot = "codex"
+	cxChan1b := monitoringEvent("cx-ch1-b", fromMS+7_000, "aa-tie-model", "auth-cx-1", "src-cx-1", false, 1, 0, 0, 0, 1, &lat100)
+	cxChan1b.Provider = "codex"
+	cxChan1b.AuthProviderSnapshot = "codex"
+	cxChan2 := monitoringEvent("cx-ch2", fromMS+8_000, "aa-tie-model", "auth-cx-2", "src-cx-2", false, 0, 0, 0, 0, 0, &lat100)
+	cxChan2.Provider = "codex"
+	cxChan2.AuthProviderSnapshot = ""
+
+	// Unknown / empty provider snapshot must remain isolated as "".
+	unknownEvt := monitoringEvent("unknown-prov", fromMS+9_000, "shared-model", "", "src-unk", true, 4, 0, 0, 0, 4, &lat500)
+	unknownEvt.Provider = ""
+	unknownEvt.AuthProviderSnapshot = ""
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		agEmptyAuth, cxEmptyAuth,
+		agChan1a, agChan1b, agChan1c,
+		cxChan1a, cxChan1b, cxChan2,
+		unknownEvt,
+	}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	rawSvc := New(db, false)
+	rawSvc.monitoringReader = nil
+	rawResp, err := rawSvc.Analytics(ctx, Request{
+		FromMS:  fromMS,
+		ToMS:    toMS,
+		Include: Include{ProviderStats: true},
+	})
+	if err != nil {
+		t.Fatalf("raw analytics: %v", err)
+	}
+	if len(rawResp.ProviderStats) != 3 {
+		t.Fatalf("raw provider_stats = %#v, want 3 providers (antigravity, codex, '')", rawResp.ProviderStats)
+	}
+	byProvider := make(map[string]ProviderStatRow, len(rawResp.ProviderStats))
+	for _, row := range rawResp.ProviderStats {
+		byProvider[row.Provider] = row
+	}
+	ag := byProvider["antigravity"]
+	if ag.Calls != 4 || math.Abs(ag.Cost-20.2) > 1e-6 || len(ag.Models) != 3 || ag.CacheHitTokens != 2 || ag.CacheHitInputTokens != 22 {
+		t.Fatalf("antigravity row = %#v", ag)
+	}
+	// alpha-model (cost=10, calls=2) before zeta-model (cost=10, calls=1) before shared-model (cost=0.2, calls=1)
+	if ag.Models[0].Model != "alpha-model" || ag.Models[1].Model != "zeta-model" || ag.Models[2].Model != "shared-model" {
+		t.Fatalf("antigravity models sort order = %#v", ag.Models)
+	}
+	cx := byProvider["codex"]
+	if cx.Calls != 4 || cx.Cost != 5 || cx.AvgLatencyMS == nil || math.Abs(*cx.AvgLatencyMS-150) > 1e-6 || cx.LatencySamples != 4 {
+		t.Fatalf("codex row (expected weighted avg latency 150, 4 samples) = %#v", cx)
+	}
+	// shared-model (cost=3, calls=1), aa-tie-model (cost=1, calls=2), zz-tie-model (cost=1, calls=1)
+	if len(cx.Models) != 3 || cx.Models[0].Model != "shared-model" || cx.Models[1].Model != "aa-tie-model" || cx.Models[2].Model != "zz-tie-model" {
+		t.Fatalf("codex models sort order = %#v", cx.Models)
+	}
+	unk, ok := byProvider[""]
+	if !ok || unk.Calls != 1 || unk.FailureCalls != 1 || unk.Cost != 4 || len(unk.Models) != 1 || unk.Models[0].Model != "shared-model" {
+		t.Fatalf("unknown provider row = %#v", unk)
+	}
+
+	// Verify Model asc tie-break when both Cost and Calls tie.
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		monitoringEvent("unk-zz", fromMS+10_000, "zz-tie-model", "", "src-unk-z", false, 1, 0, 0, 0, 1, nil),
+		monitoringEvent("unk-aa", fromMS+11_000, "aa-tie-model", "", "src-unk-a", false, 1, 0, 0, 0, 1, nil),
+	}); err != nil {
+		t.Fatalf("insert tie events: %v", err)
+	}
+	rawTieResp, err := rawSvc.Analytics(ctx, Request{
+		FromMS:  fromMS,
+		ToMS:    toMS,
+		Include: Include{ProviderStats: true},
+	})
+	if err != nil {
+		t.Fatalf("raw tie analytics: %v", err)
+	}
+	for _, row := range rawTieResp.ProviderStats {
+		if row.Provider == "" {
+			if len(row.Models) != 3 || row.Models[0].Model != "shared-model" || row.Models[1].Model != "aa-tie-model" || row.Models[2].Model != "zz-tie-model" {
+				t.Fatalf("unknown provider tie sort order = %#v", row.Models)
+			}
+		}
+	}
+
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	svc := New(db)
+	if _, available := svc.monitoringReader.AccountStats(ctx, store.AnalyticsFilter{FromMS: fromMS, ToMS: toMS, IncludeFailed: true}); !available {
+		t.Fatalf("expected derived monitoring AccountStats reader to be available")
+	}
+	derivedResp, err := svc.Analytics(ctx, Request{
+		FromMS:  fromMS,
+		ToMS:    toMS,
+		Include: Include{ProviderStats: true},
+	})
+	if err != nil {
+		t.Fatalf("derived analytics: %v", err)
+	}
+	if !reflect.DeepEqual(derivedResp.ProviderStats, rawTieResp.ProviderStats) {
+		t.Fatalf("derived vs raw provider_stats mismatch\nderived=%#v\nraw=%#v", derivedResp.ProviderStats, rawTieResp.ProviderStats)
+	}
+}
+
+type countingUsageEventsRepo struct {
+	usageevent.Repository
+	channelModelCalls         atomic.Int64
+	channelProviderModelCalls atomic.Int64
+}
+
+func (r *countingUsageEventsRepo) ChannelModelStatsWithFilter(ctx context.Context, filter usageevent.AnalyticsFilter) ([]usageevent.ChannelModelStat, error) {
+	r.channelModelCalls.Add(1)
+	return r.Repository.ChannelModelStatsWithFilter(ctx, filter)
+}
+
+func (r *countingUsageEventsRepo) ChannelProviderModelStatsWithFilter(ctx context.Context, filter usageevent.AnalyticsFilter) ([]usageevent.ChannelProviderModelStat, error) {
+	r.channelProviderModelCalls.Add(1)
+	return r.Repository.ChannelProviderModelStatsWithFilter(ctx, filter)
+}
+
+func TestAnalyticsChannelShareAndProviderStatsRawProjectionAndStoredParity(t *testing.T) {
+	db, sqlDB := openMonitoringTestStoreWithSQL(t)
+	ctx := context.Background()
+	day0 := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC).UnixMilli()
+	fullFromMS := day0
+	fullToMS := day0 + 24*60*60*1000
+	partialFromMS := day0 + 60*60*1000
+	partialToMS := day0 + 23*60*60*1000
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"gpt-a":        {Prompt: 1_000_000},
+		"shared-model": {Prompt: 1_000_000},
+	}); err != nil {
+		t.Fatalf("save model prices: %v", err)
+	}
+
+	lat100 := int64(100)
+	lat200 := int64(200)
+	lat300 := int64(300)
+	lat0 := int64(0)
+
+	// Shared auth_index band: 1 explicit a-snapshot request + 2 snapshot-less z-provider requests.
+	// Legacy channel_share must keep a-snapshot precedence, while provider_stats separates them.
+	sharedExplicit := monitoringEvent("shared-explicit", day0+2*60*60*1000, "gpt-a", "auth-shared", "src-shared", false, 1, 0, 0, 0, 1, &lat100)
+	sharedExplicit.Provider = "z-provider"
+	sharedExplicit.AuthProviderSnapshot = "a-snapshot"
+
+	sharedFallback1 := monitoringEvent("shared-fallback-1", day0+2*60*60*1000+1_000, "gpt-a", "auth-shared", "src-shared", false, 2, 0, 0, 0, 2, &lat200)
+	sharedFallback1.Provider = "z-provider"
+	sharedFallback1.AuthProviderSnapshot = ""
+
+	sharedFallback2 := monitoringEvent("shared-fallback-2", day0+2*60*60*1000+2_000, "gpt-a", "auth-shared", "src-shared", false, 3, 0, 0, 0, 3, &lat300)
+	sharedFallback2.Provider = "z-provider"
+	sharedFallback2.AuthProviderSnapshot = ""
+
+	// Blank "" vs literal "Unknown" provider on empty auth_index must remain strictly separated.
+	blankProv := monitoringEvent("blank-prov", day0+3*60*60*1000, "shared-model", "", "src-blank", false, 4, 0, 0, 0, 4, &lat100)
+	blankProv.Provider = ""
+	blankProv.AuthProviderSnapshot = ""
+
+	literalUnknown := monitoringEvent("literal-unknown", day0+3*60*60*1000+1_000, "shared-model", "", "src-lit-unk", false, 5, 0, 0, 0, 5, &lat300)
+	literalUnknown.Provider = "Unknown"
+	literalUnknown.AuthProviderSnapshot = "Unknown"
+
+	// Case variants "Codex" and "codex" + unequal latency samples + stale provider mismatch:
+	// Group 1 (auth-cx-1): 10 calls total, 1 sample @ 100ms, 5 zero-latency calls, 4 nil-latency calls.
+	// Note: 1 event carries stale Provider="antigravity" with AuthProviderSnapshot="Codex".
+	events := []usage.Event{
+		sharedExplicit,
+		sharedFallback1,
+		sharedFallback2,
+		blankProv,
+		literalUnknown,
+	}
+	cxSample := monitoringEvent("cx-sample-1", day0+4*60*60*1000, "shared-model", "auth-cx-1", "src-cx-1", false, 1, 0, 0, 0, 1, &lat100)
+	cxSample.Provider = "antigravity"
+	cxSample.AuthProviderSnapshot = "Codex"
+	events = append(events, cxSample)
+	for i := range 5 {
+		e := monitoringEvent(fmt.Sprintf("cx-zero-%d", i), day0+4*60*60*1000+int64(i+1)*1_000, "shared-model", "auth-cx-1", "src-cx-1", false, 1, 0, 0, 0, 1, &lat0)
+		e.Provider = "codex"
+		e.AuthProviderSnapshot = "codex"
+		events = append(events, e)
+	}
+	for i := range 4 {
+		e := monitoringEvent(fmt.Sprintf("cx-nil-%d", i), day0+4*60*60*1000+int64(i+10)*1_000, "shared-model", "auth-cx-1", "src-cx-1", false, 1, 0, 0, 0, 1, nil)
+		e.Provider = "codex"
+		e.AuthProviderSnapshot = "codex"
+		events = append(events, e)
+	}
+	// Group 2 (auth-cx-2): 3 calls / 3 samples @ 300ms => combined codex latency = (1*100 + 3*300)/4 = 250ms, LatencySamples = 4.
+	for i := range 3 {
+		e := monitoringEvent(fmt.Sprintf("cx-hi-%d", i), day0+5*60*60*1000+int64(i+1)*1_000, "shared-model", "auth-cx-2", "src-cx-2", false, 1, 0, 0, 0, 1, &lat300)
+		e.Provider = "Codex"
+		e.AuthProviderSnapshot = "Codex"
+		events = append(events, e)
+	}
+
+	if _, err := db.InsertEvents(ctx, events); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	origUsageEvents := db.UsageEvents
+	countingRepo := &countingUsageEventsRepo{Repository: origUsageEvents}
+	db.UsageEvents = countingRepo
+	t.Cleanup(func() { db.UsageEvents = origUsageEvents })
+
+	// 1) Force TRUE raw SQL path (monitoringReader = nil) and verify single combined query.
+	rawSvc := New(db, false)
+	rawSvc.monitoringReader = nil
+	rawResp, err := rawSvc.Analytics(ctx, Request{
+		FromMS: fullFromMS,
+		ToMS:   fullToMS,
+		Include: Include{
+			ChannelShare:  true,
+			ProviderStats: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("raw analytics: %v", err)
+	}
+	if countingRepo.channelProviderModelCalls.Load() != 1 || countingRepo.channelModelCalls.Load() != 0 {
+		t.Fatalf("raw query counts = provider:%d channel:%d, want 1 and 0", countingRepo.channelProviderModelCalls.Load(), countingRepo.channelModelCalls.Load())
+	}
+
+	// Verify legacy channel_share snapshot & totals for shared auth_index.
+	channelByAuth := make(map[string]ChannelShareRow, len(rawResp.ChannelShare))
+	for _, row := range rawResp.ChannelShare {
+		channelByAuth[row.AuthIndex] = row
+	}
+	sharedChannel, ok := channelByAuth["auth-shared"]
+	if !ok || sharedChannel.AuthProviderSnapshot != "a-snapshot" || sharedChannel.Calls != 3 || math.Abs(sharedChannel.Cost-6) > 1e-6 || sharedChannel.AvgLatencyMS == nil || math.Abs(*sharedChannel.AvgLatencyMS-200) > 1e-6 {
+		t.Fatalf("shared channel_share row = %#v", sharedChannel)
+	}
+
+	// Verify provider_stats: 5 distinct canonical rows ("a-snapshot", "z-provider", "codex", "unknown", "").
+	if len(rawResp.ProviderStats) != 5 {
+		t.Fatalf("raw provider_stats = %#v, want 5 providers", rawResp.ProviderStats)
+	}
+	providerByKey := make(map[string]ProviderStatRow, len(rawResp.ProviderStats))
+	for _, row := range rawResp.ProviderStats {
+		providerByKey[row.Provider] = row
+	}
+	if row, exists := providerByKey["a-snapshot"]; !exists || row.Calls != 1 || math.Abs(row.Cost-1) > 1e-6 {
+		t.Fatalf("a-snapshot provider row = %#v", row)
+	}
+	if row, exists := providerByKey["z-provider"]; !exists || row.Calls != 2 || math.Abs(row.Cost-5) > 1e-6 {
+		t.Fatalf("z-provider provider row = %#v", row)
+	}
+	if row, exists := providerByKey["unknown"]; !exists || row.Calls != 1 || math.Abs(row.Cost-5) > 1e-6 {
+		t.Fatalf("literal unknown provider row = %#v", row)
+	}
+	if row, exists := providerByKey[""]; !exists || row.Calls != 1 || math.Abs(row.Cost-4) > 1e-6 {
+		t.Fatalf("blank provider row = %#v", row)
+	}
+	codexRow, exists := providerByKey["codex"]
+	if !exists || codexRow.Calls != 13 || codexRow.LatencySamples != 4 || codexRow.AvgLatencyMS == nil || math.Abs(*codexRow.AvgLatencyMS-250) > 1e-6 {
+		t.Fatalf("merged codex row (expected 13 calls, 4 samples, 250ms avg) = %#v", codexRow)
+	}
+
+	// Verify snapshot-first event & provider filtering on raw path:
+	// "cx-sample-1" has Provider="antigravity" and AuthProviderSnapshot="Codex", so filtering by "antigravity" returns 0 events
+	// while filtering by "codex" returns all 13 codex events.
+	rawCodexEvents, err := rawSvc.Analytics(ctx, Request{
+		FromMS:  fullFromMS,
+		ToMS:    fullToMS,
+		Filters: Filters{Providers: []string{"codex"}},
+		Include: Include{EventsPage: &EventsPage{Limit: 50}},
+	})
+	if err != nil {
+		t.Fatalf("raw codex events: %v", err)
+	}
+	if rawCodexEvents.Events == nil || len(rawCodexEvents.Events.Items) != 13 {
+		t.Fatalf("raw codex events = %#v, want 13", rawCodexEvents.Events)
+	}
+	rawAgEvents, err := rawSvc.Analytics(ctx, Request{
+		FromMS:  fullFromMS,
+		ToMS:    fullToMS,
+		Filters: Filters{Providers: []string{"antigravity"}},
+		Include: Include{EventsPage: &EventsPage{Limit: 50}},
+	})
+	if err != nil {
+		t.Fatalf("raw antigravity events: %v", err)
+	}
+	if rawAgEvents.Events == nil || len(rawAgEvents.Events.Items) != 0 {
+		t.Fatalf("raw antigravity events = %#v, want 0 (stale provider overridden by snapshot)", rawAgEvents.Events)
+	}
+
+	// 2) Explicit projection read path (partial UTC day [day0+1h, day0+23h), projection caught up).
+	for {
+		res, err := db.CatchUpUsageMonitoringProjection(ctx, 1000, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up projection: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	countingRepo.channelProviderModelCalls.Store(0)
+	projSvc := New(db, false)
+	projResp, err := projSvc.Analytics(ctx, Request{
+		FromMS: partialFromMS,
+		ToMS:   partialToMS,
+		Include: Include{
+			ChannelShare:  true,
+			ProviderStats: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("projection analytics: %v", err)
+	}
+	if countingRepo.channelProviderModelCalls.Load() != 0 || countingRepo.channelModelCalls.Load() != 0 {
+		t.Fatalf("projection path fell back to raw SQL: provider:%d channel:%d", countingRepo.channelProviderModelCalls.Load(), countingRepo.channelModelCalls.Load())
+	}
+	if !reflect.DeepEqual(projResp.ChannelShare, rawResp.ChannelShare) {
+		t.Fatalf("projection vs raw channel_share mismatch\nproj=%#v\nraw=%#v", projResp.ChannelShare, rawResp.ChannelShare)
+	}
+	if !reflect.DeepEqual(projResp.ProviderStats, rawResp.ProviderStats) {
+		t.Fatalf("projection vs raw provider_stats mismatch\nproj=%#v\nraw=%#v", projResp.ProviderStats, rawResp.ProviderStats)
+	}
+	projCodexEvents, err := projSvc.Analytics(ctx, Request{
+		FromMS:  partialFromMS,
+		ToMS:    partialToMS,
+		Filters: Filters{Providers: []string{"codex"}},
+		Include: Include{EventsPage: &EventsPage{Limit: 50}},
+	})
+	if err != nil {
+		t.Fatalf("projection codex events: %v", err)
+	}
+	if projCodexEvents.Events == nil || len(projCodexEvents.Events.Items) != 13 {
+		t.Fatalf("projection codex events = %#v, want 13", projCodexEvents.Events)
+	}
+	projAgEvents, err := projSvc.Analytics(ctx, Request{
+		FromMS:  partialFromMS,
+		ToMS:    partialToMS,
+		Filters: Filters{Providers: []string{"antigravity"}},
+		Include: Include{EventsPage: &EventsPage{Limit: 50}},
+	})
+	if err != nil {
+		t.Fatalf("projection antigravity events: %v", err)
+	}
+	if projAgEvents.Events == nil || len(projAgEvents.Events.Items) != 0 {
+		t.Fatalf("projection antigravity events = %#v, want 0", projAgEvents.Events)
+	}
+
+	// 3) Stored daily rollup read path (full UTC day [day0, day0+24h) after CatchUpUsageMonitoringStats).
+	for {
+		res, err := db.CatchUpUsageMonitoringStats(ctx, 1000, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up monitoring stats: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	var rollupRows int
+	if err := sqlDB.QueryRowContext(ctx, `select count(*) from usage_monitoring_account_daily_rollups_v1 where bucket_ms = ?`, day0).Scan(&rollupRows); err != nil {
+		t.Fatalf("count daily rollup rows: %v", err)
+	}
+	if rollupRows == 0 {
+		t.Fatalf("expected stored daily rollup rows for day0=%d", day0)
+	}
+	countingRepo.channelProviderModelCalls.Store(0)
+	storedSvc := New(db, false)
+	storedResp, err := storedSvc.Analytics(ctx, Request{
+		FromMS: fullFromMS,
+		ToMS:   fullToMS,
+		Include: Include{
+			ChannelShare:  true,
+			ProviderStats: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("stored daily analytics: %v", err)
+	}
+	if countingRepo.channelProviderModelCalls.Load() != 0 || countingRepo.channelModelCalls.Load() != 0 {
+		t.Fatalf("stored daily path fell back to raw SQL: provider:%d channel:%d", countingRepo.channelProviderModelCalls.Load(), countingRepo.channelModelCalls.Load())
+	}
+	if !reflect.DeepEqual(storedResp.ChannelShare, rawResp.ChannelShare) {
+		t.Fatalf("stored daily vs raw channel_share mismatch\nstored=%#v\nraw=%#v", storedResp.ChannelShare, rawResp.ChannelShare)
+	}
+	if !reflect.DeepEqual(storedResp.ProviderStats, rawResp.ProviderStats) {
+		t.Fatalf("stored daily vs raw provider_stats mismatch\nstored=%#v\nraw=%#v", storedResp.ProviderStats, rawResp.ProviderStats)
+	}
+
+	// Also verify stored daily rollup provider filter matches snapshot-first.
+	storedAgResp, err := storedSvc.Analytics(ctx, Request{
+		FromMS:  fullFromMS,
+		ToMS:    fullToMS,
+		Filters: Filters{Providers: []string{"antigravity"}},
+		Include: Include{ProviderStats: true},
+	})
+	if err != nil {
+		t.Fatalf("stored filtered antigravity analytics: %v", err)
+	}
+	if len(storedAgResp.ProviderStats) != 0 {
+		t.Fatalf("stored filtered antigravity provider_stats = %#v, want empty", storedAgResp.ProviderStats)
+	}
+ }
+
+func TestAnalyticsWhitespaceProviderSnapshotFallsBackToProviderAcrossRawProjectionAndStored(t *testing.T) {
+	db, sqlDB := openMonitoringTestStoreWithSQL(t)
+	ctx := context.Background()
+	day0 := time.Date(2026, 6, 11, 0, 0, 0, 0, time.UTC).UnixMilli()
+	fullFromMS := day0
+	fullToMS := day0 + 24*60*60*1000
+	partialFromMS := day0 + 60*60*1000
+	partialToMS := day0 + 23*60*60*1000
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"gpt-a": {Prompt: 1_000_000},
+	}); err != nil {
+		t.Fatalf("save model prices: %v", err)
+	}
+
+	lat100 := int64(100)
+	lat200 := int64(200)
+	lat300 := int64(300)
+
+	wsCodex := monitoringEvent("ws-codex", day0+2*60*60*1000, "gpt-a", "auth-ws-1", "src-ws-1", false, 2, 0, 0, 0, 2, &lat100)
+	wsCodex.AccountSnapshot = "ws@example.com"
+	wsCodex.Provider = "codex"
+	wsCodex.AuthProviderSnapshot = "   "
+
+	explicitCodex := monitoringEvent("explicit-codex", day0+2*60*60*1000+1_000, "gpt-a", "auth-ws-2", "src-ws-2", false, 3, 0, 0, 0, 3, &lat300)
+	explicitCodex.AccountSnapshot = "explicit@example.com"
+	explicitCodex.Provider = "codex"
+	explicitCodex.AuthProviderSnapshot = "Codex"
+
+	otherAg := monitoringEvent("other-ag", day0+3*60*60*1000, "gpt-a", "auth-ag-1", "src-ag-1", false, 5, 0, 0, 0, 5, &lat200)
+	otherAg.AccountSnapshot = "ag@example.com"
+	otherAg.Provider = "antigravity"
+	otherAg.AuthProviderSnapshot = "antigravity"
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{wsCodex, explicitCodex, otherAg}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	origUsageEvents := db.UsageEvents
+	countingRepo := &countingUsageEventsRepo{Repository: origUsageEvents}
+	db.UsageEvents = countingRepo
+	t.Cleanup(func() { db.UsageEvents = origUsageEvents })
+
+	assertUnfiltered := func(stage string, resp Response) {
+		t.Helper()
+		if len(resp.ProviderStats) != 2 {
+			t.Fatalf("%s provider_stats = %#v, want 2 providers (codex, antigravity)", stage, resp.ProviderStats)
+		}
+		byProvider := make(map[string]ProviderStatRow, len(resp.ProviderStats))
+		for _, row := range resp.ProviderStats {
+			byProvider[row.Provider] = row
+		}
+		cxRow, ok := byProvider["codex"]
+		if !ok || cxRow.Calls != 2 || math.Abs(cxRow.Cost-5) > 1e-6 || cxRow.AvgLatencyMS == nil || math.Abs(*cxRow.AvgLatencyMS-200) > 1e-6 {
+			t.Fatalf("%s codex provider_stats = %#v", stage, cxRow)
+		}
+		if _, hasEmpty := byProvider[""]; hasEmpty {
+			t.Fatalf("%s unexpectedly kept blank provider bucket: %#v", stage, resp.ProviderStats)
+		}
+		var wsAccount *AccountStatRow
+		for i := range resp.AccountStats {
+			if len(resp.AccountStats[i].AuthIndices) == 1 && resp.AccountStats[i].AuthIndices[0] == "auth-ws-1" {
+				wsAccount = &resp.AccountStats[i]
+				break
+			}
+		}
+		if wsAccount == nil || wsAccount.AuthProviderSnapshot != "codex" {
+			t.Fatalf("%s whitespace account_stats = %#v", stage, resp.AccountStats)
+		}
+	}
+
+	assertCodexFiltered := func(stage string, resp Response) {
+		t.Helper()
+		if resp.Summary == nil || resp.Summary.TotalCalls != 2 || math.Abs(resp.Summary.TotalCost-5) > 1e-6 {
+			t.Fatalf("%s filtered summary = %#v", stage, resp.Summary)
+		}
+		if len(resp.ProviderStats) != 1 || resp.ProviderStats[0].Provider != "codex" || resp.ProviderStats[0].Calls != 2 {
+			t.Fatalf("%s filtered provider_stats = %#v", stage, resp.ProviderStats)
+		}
+		if len(resp.AccountStats) != 2 {
+			t.Fatalf("%s filtered account_stats = %#v, want 2", stage, resp.AccountStats)
+		}
+		for _, account := range resp.AccountStats {
+			if account.AuthProviderSnapshot != "codex" {
+				t.Fatalf("%s filtered account row provider = %#v, want codex", stage, account)
+			}
+		}
+	}
+
+	// 1) Raw SQL path
+	rawSvc := New(db, false)
+	rawSvc.monitoringReader = nil
+	rawAll, err := rawSvc.Analytics(ctx, Request{
+		FromMS:  fullFromMS,
+		ToMS:    fullToMS,
+		Include: Include{ProviderStats: true, AccountStats: true},
+	})
+	if err != nil {
+		t.Fatalf("raw unfiltered analytics: %v", err)
+	}
+	assertUnfiltered("raw", rawAll)
+
+	rawCodex, err := rawSvc.Analytics(ctx, Request{
+		FromMS:  fullFromMS,
+		ToMS:    fullToMS,
+		Filters: Filters{Providers: []string{"codex"}},
+		Include: Include{Summary: true, ProviderStats: true, AccountStats: true, EventsPage: &EventsPage{Limit: 50}},
+	})
+	if err != nil {
+		t.Fatalf("raw filtered codex analytics: %v", err)
+	}
+	assertCodexFiltered("raw", rawCodex)
+	if rawCodex.Events == nil || len(rawCodex.Events.Items) != 2 {
+		t.Fatalf("raw filtered codex events = %#v, want 2", rawCodex.Events)
+	}
+
+	// 2) Projection path
+	for {
+		res, err := db.CatchUpUsageMonitoringProjection(ctx, 1000, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up projection: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	countingRepo.channelProviderModelCalls.Store(0)
+	projSvc := New(db, false)
+	projAll, err := projSvc.Analytics(ctx, Request{
+		FromMS:  partialFromMS,
+		ToMS:    partialToMS,
+		Include: Include{ProviderStats: true, AccountStats: true},
+	})
+	if err != nil {
+		t.Fatalf("projection unfiltered analytics: %v", err)
+	}
+	if countingRepo.channelProviderModelCalls.Load() != 0 || countingRepo.channelModelCalls.Load() != 0 {
+		t.Fatalf("projection path fell back to raw SQL: provider:%d channel:%d", countingRepo.channelProviderModelCalls.Load(), countingRepo.channelModelCalls.Load())
+	}
+	assertUnfiltered("projection", projAll)
+	if !reflect.DeepEqual(projAll.ProviderStats, rawAll.ProviderStats) {
+		t.Fatalf("projection vs raw provider_stats mismatch\nproj=%#v\nraw=%#v", projAll.ProviderStats, rawAll.ProviderStats)
+	}
+
+	projCodex, err := projSvc.Analytics(ctx, Request{
+		FromMS:  partialFromMS,
+		ToMS:    partialToMS,
+		Filters: Filters{Providers: []string{"codex"}},
+		Include: Include{Summary: true, ProviderStats: true, AccountStats: true, EventsPage: &EventsPage{Limit: 50}},
+	})
+	if err != nil {
+		t.Fatalf("projection filtered codex analytics: %v", err)
+	}
+	assertCodexFiltered("projection", projCodex)
+	if projCodex.Events == nil || len(projCodex.Events.Items) != 2 {
+		t.Fatalf("projection filtered codex events = %#v, want 2", projCodex.Events)
+	}
+	if !reflect.DeepEqual(projCodex.ProviderStats, rawCodex.ProviderStats) {
+		t.Fatalf("projection vs raw filtered provider_stats mismatch\nproj=%#v\nraw=%#v", projCodex.ProviderStats, rawCodex.ProviderStats)
+	}
+
+	// 3) Stored daily rollup path
+	for {
+		res, err := db.CatchUpUsageMonitoringStats(ctx, 1000, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up stats: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	var rollupRows int
+	if err := sqlDB.QueryRowContext(ctx, `select count(*) from usage_monitoring_account_daily_rollups_v1 where bucket_ms = ?`, day0).Scan(&rollupRows); err != nil {
+		t.Fatalf("count daily rollup rows: %v", err)
+	}
+	if rollupRows == 0 {
+		t.Fatalf("expected stored daily rollup rows for day0=%d", day0)
+	}
+	countingRepo.channelProviderModelCalls.Store(0)
+	storedSvc := New(db, false)
+	storedAll, err := storedSvc.Analytics(ctx, Request{
+		FromMS:  fullFromMS,
+		ToMS:    fullToMS,
+		Include: Include{ProviderStats: true, AccountStats: true},
+	})
+	if err != nil {
+		t.Fatalf("stored unfiltered analytics: %v", err)
+	}
+	if countingRepo.channelProviderModelCalls.Load() != 0 || countingRepo.channelModelCalls.Load() != 0 {
+		t.Fatalf("stored daily path fell back to raw SQL: provider:%d channel:%d", countingRepo.channelProviderModelCalls.Load(), countingRepo.channelModelCalls.Load())
+	}
+	assertUnfiltered("stored", storedAll)
+	if !reflect.DeepEqual(storedAll.ProviderStats, rawAll.ProviderStats) {
+		t.Fatalf("stored vs raw provider_stats mismatch\nstored=%#v\nraw=%#v", storedAll.ProviderStats, rawAll.ProviderStats)
+	}
+	if !reflect.DeepEqual(storedAll.AccountStats, rawAll.AccountStats) {
+		t.Fatalf("stored vs raw account_stats mismatch\nstored=%#v\nraw=%#v", storedAll.AccountStats, rawAll.AccountStats)
+	}
+
+	storedCodex, err := storedSvc.Analytics(ctx, Request{
+		FromMS:  fullFromMS,
+		ToMS:    fullToMS,
+		Filters: Filters{Providers: []string{"codex"}},
+		Include: Include{Summary: true, ProviderStats: true, AccountStats: true},
+	})
+	if err != nil {
+		t.Fatalf("stored filtered codex analytics: %v", err)
+	}
+	assertCodexFiltered("stored", storedCodex)
+	if !reflect.DeepEqual(storedCodex.ProviderStats, rawCodex.ProviderStats) {
+		t.Fatalf("stored vs raw filtered provider_stats mismatch\nstored=%#v\nraw=%#v", storedCodex.ProviderStats, rawCodex.ProviderStats)
+	}
+	if !reflect.DeepEqual(storedCodex.AccountStats, rawCodex.AccountStats) {
+		t.Fatalf("stored vs raw filtered account_stats mismatch\nstored=%#v\nraw=%#v", storedCodex.AccountStats, rawCodex.AccountStats)
 	}
 }
 

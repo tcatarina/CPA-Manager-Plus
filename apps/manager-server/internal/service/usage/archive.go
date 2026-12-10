@@ -486,6 +486,19 @@ func (s *Service) MaintenanceStatus(ctx context.Context) (MaintenanceStatus, err
 	}
 
 	aggregateTargetEventID := max(aggregate.TargetEventID, latestEventID)
+	migrationReady := migration.Status == datamigration.StatusCompleted
+	hourlyAggregateReady := aggregate.SchemaVersion == usageaggregate.SchemaVersion &&
+		aggregate.Status == "ready" &&
+		usageaggregate.IsCurrentStructureRevisionWithMigration(
+			aggregate.StructureRevision,
+			usageaggregate.CacheAccountingMigrationContext{
+				Completed:                  migrationReady,
+				PersistedAggregateRevision: migration.AggregateRevision,
+				StartedAtMS:                migration.StartedAtMS,
+				TargetEventID:              migration.TargetEventID,
+			},
+		) &&
+		aggregate.CoverageEventID >= aggregateTargetEventID
 	status := MaintenanceStatus{
 		RawEventCount:         counts.RawEventCount,
 		RawMinTimestampMS:     counts.RawMinTimestampMS,
@@ -510,27 +523,21 @@ func (s *Service) MaintenanceStatus(ctx context.Context) (MaintenanceStatus, err
 			UpdatedAtMS:     aggregate.UpdatedAtMS,
 		},
 		Readiness: MaintenanceReadiness{
-			MigrationReady: migration.Status == datamigration.StatusCompleted,
-			HourlyAggregateReady: aggregate.SchemaVersion == usageaggregate.SchemaVersion &&
-				aggregate.Status == "ready" &&
-				usageaggregate.IsCurrentStructureRevision(aggregate.StructureRevision) &&
-				aggregate.CoverageEventID >= aggregateTargetEventID,
+			MigrationReady:       migrationReady,
+			HourlyAggregateReady: hourlyAggregateReady,
 			ArchiveDeleteEnabled: manager.config.AggregateReadsEnabled,
 		},
 		MigrationCoverage: MaintenanceCoverageSummary{
 			Status:           migration.Status,
 			WatermarkEventID: migration.LastEventID,
 			TargetEventID:    migration.TargetEventID,
-			Complete:         migration.Status == datamigration.StatusCompleted,
+			Complete:         migrationReady,
 		},
 		HourlyAggregateCoverage: MaintenanceCoverageSummary{
 			Status:           aggregate.Status,
 			WatermarkEventID: aggregate.CoverageEventID,
 			TargetEventID:    aggregateTargetEventID,
-			Complete: aggregate.SchemaVersion == usageaggregate.SchemaVersion &&
-				aggregate.Status == "ready" &&
-				usageaggregate.IsCurrentStructureRevision(aggregate.StructureRevision) &&
-				aggregate.CoverageEventID >= aggregateTargetEventID,
+			Complete:         hourlyAggregateReady,
 		},
 		Storage:                      pageStats,
 		CompactRequiresStoppedServer: true,
@@ -866,91 +873,100 @@ func (m *archiveManager) archiveLocked(ctx context.Context, runID string) (Archi
 	}
 	if current.Mode == usagearchive.RunModeManual {
 		if err := m.ensureManualArchiveReadiness(ctx); err != nil {
+			if current.Status == usagearchive.StatusArchiving {
+				return ArchiveStatus{}, m.recordFailure(ctx, current.ID, usagearchive.StatusArchiving, err)
+			}
 			return ArchiveStatus{}, err
 		}
 	}
 	run, err := m.store.UsageArchives.BeginArchive(ctx, runID, time.Now().UnixMilli())
 	if err != nil {
+		if current.Status == usagearchive.StatusArchiving {
+			return ArchiveStatus{}, m.recordFailure(ctx, current.ID, usagearchive.StatusArchiving, err)
+		}
 		return ArchiveStatus{}, err
 	}
-	if err := m.ensureRunDirectory(run.ID); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+	activeRunID := run.ID
+	if err := m.ensureRunDirectory(activeRunID); err != nil {
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
-	segments, err := m.store.UsageArchives.Segments(ctx, run.ID)
+	segments, err := m.store.UsageArchives.Segments(ctx, activeRunID)
 	if err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
 	nextSequence := len(segments) + 1
 	afterEventID := run.LastArchivedEventID
 	for run.ArchivedEventCount < run.EventCount {
 		if err := ctx.Err(); err != nil {
-			return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 		}
 		records, err := m.store.UsageArchives.Records(
 			ctx,
-			run.ID,
+			activeRunID,
 			afterEventID,
 			m.config.SegmentEventLimit,
 			m.config.SegmentByteLimit,
 		)
 		if err != nil {
-			return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 		}
 		if len(records) == 0 {
 			err := fmt.Errorf("%w: archive stopped after %d of %d events", ErrArchiveCoverageIncomplete, run.ArchivedEventCount, run.EventCount)
-			return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 		}
-		segment, refs, err := m.writeSegment(run.ID, nextSequence, records)
+		segment, refs, err := m.writeSegment(activeRunID, nextSequence, records)
 		if err != nil {
-			return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 		}
 		if err := m.callTestHook("segment_published"); err != nil {
-			return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 		}
-		run, err = m.store.UsageArchives.RecordSegment(ctx, run.ID, segment, refs, time.Now().UnixMilli())
+		updatedRun, err := m.store.UsageArchives.RecordSegment(ctx, activeRunID, segment, refs, time.Now().UnixMilli())
 		if err != nil {
-			return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 		}
+		run = updatedRun
 		afterEventID = run.LastArchivedEventID
 		nextSequence++
 	}
-	segments, err = m.store.UsageArchives.Segments(ctx, run.ID)
+	segments, err = m.store.UsageArchives.Segments(ctx, activeRunID)
 	if err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
-	m.reportProgress(ctx, run.ID, usagearchive.StatusArchiving, usagearchive.ProgressArchiveFinalizing, 0, int64(len(segments)), "segments")
+	m.reportProgress(ctx, activeRunID, usagearchive.StatusArchiving, usagearchive.ProgressArchiveFinalizing, 0, int64(len(segments)), "segments")
 	if err := m.callTestHook("archive_finalizing_started"); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
 	generatedAtMS := time.Now().UnixMilli()
 	manifest, err := m.buildManifest(ctx, run, segments, generatedAtMS, func(completed, total int64) {
-		m.reportProgress(ctx, run.ID, usagearchive.StatusArchiving, usagearchive.ProgressArchiveFinalizing, completed, total, "segments")
+		m.reportProgress(ctx, activeRunID, usagearchive.StatusArchiving, usagearchive.ProgressArchiveFinalizing, completed, total, "segments")
 	})
 	if err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
-	m.reportProgress(ctx, run.ID, usagearchive.StatusArchiving, usagearchive.ProgressArchivePublishing, 0, 0, "")
+	m.reportProgress(ctx, activeRunID, usagearchive.StatusArchiving, usagearchive.ProgressArchivePublishing, 0, 0, "")
 	if err := m.callTestHook("archive_publishing_started"); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
-	manifestFile, manifestSHA256, err := m.writeManifest(run.ID, manifest)
+	manifestFile, manifestSHA256, err := m.writeManifest(activeRunID, manifest)
 	if err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
 	if err := m.callTestHook("manifest_published"); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
-	run, err = m.store.UsageArchives.MarkArchived(
+	updatedRun, err := m.store.UsageArchives.MarkArchived(
 		ctx,
-		run.ID,
+		activeRunID,
 		manifest.EventHashDigest,
 		manifestFile,
 		manifestSHA256,
 		generatedAtMS,
 	)
 	if err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusArchiving, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusArchiving, err)
 	}
+	run = updatedRun
 	return ArchiveStatus{Run: run, Segments: segments}, nil
 }
 
@@ -990,26 +1006,31 @@ func (m *archiveManager) verifyLocked(ctx context.Context, runID string) (Archiv
 	}
 	run, err := m.store.UsageArchives.BeginVerification(ctx, runID, time.Now().UnixMilli())
 	if err != nil {
+		if status.Run.Status == usagearchive.StatusVerifying {
+			return ArchiveStatus{}, m.recordFailure(ctx, status.Run.ID, usagearchive.StatusVerifying, err)
+		}
 		return ArchiveStatus{}, err
 	}
-	segments, err := m.store.UsageArchives.Segments(ctx, run.ID)
+	activeRunID := run.ID
+	segments, err := m.store.UsageArchives.Segments(ctx, activeRunID)
 	if err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusVerifying, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusVerifying, err)
 	}
-	m.reportProgress(ctx, run.ID, usagearchive.StatusVerifying, usagearchive.ProgressVerifyingArchive, 0, int64(len(segments)), "segments")
+	m.reportProgress(ctx, activeRunID, usagearchive.StatusVerifying, usagearchive.ProgressVerifyingArchive, 0, int64(len(segments)), "segments")
 	if err := m.callTestHook("archive_verification_started"); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusVerifying, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusVerifying, err)
 	}
 	if err := m.verifyManifest(ctx, run, segments, func(completed, total int64) {
-		m.reportProgress(ctx, run.ID, usagearchive.StatusVerifying, usagearchive.ProgressVerifyingArchive, completed, total, "segments")
+		m.reportProgress(ctx, activeRunID, usagearchive.StatusVerifying, usagearchive.ProgressVerifyingArchive, completed, total, "segments")
 	}); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusVerifying, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusVerifying, err)
 	}
-	run, err = m.store.UsageArchives.MarkVerified(ctx, run.ID, time.Now().UnixMilli())
+	updatedRun, err := m.store.UsageArchives.MarkVerified(ctx, activeRunID, time.Now().UnixMilli())
 	if err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusVerifying, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusVerifying, err)
 	}
-	segments, err = m.store.UsageArchives.Segments(ctx, run.ID)
+	run = updatedRun
+	segments, err = m.store.UsageArchives.Segments(ctx, activeRunID)
 	if err != nil {
 		return ArchiveStatus{}, err
 	}
@@ -1025,6 +1046,9 @@ func (m *archiveManager) deleteLocked(ctx context.Context, runID string) (Archiv
 		return status, nil
 	}
 	if !m.config.AggregateReadsEnabled {
+		if status.Run.Status == usagearchive.StatusDeleting {
+			return ArchiveStatus{}, m.recordFailure(ctx, status.Run.ID, usagearchive.StatusDeleting, ErrArchiveDeleteUnavailable)
+		}
 		return ArchiveStatus{}, ErrArchiveDeleteUnavailable
 	}
 	switch status.Run.Status {
@@ -1038,44 +1062,48 @@ func (m *archiveManager) deleteLocked(ctx context.Context, runID string) (Archiv
 	}
 	run, err := m.store.UsageArchives.BeginDelete(ctx, runID, time.Now().UnixMilli())
 	if err != nil {
+		if status.Run.Status == usagearchive.StatusDeleting {
+			return ArchiveStatus{}, m.recordFailure(ctx, status.Run.ID, usagearchive.StatusDeleting, err)
+		}
 		return ArchiveStatus{}, err
 	}
+	activeRunID := run.ID
 	// A persisted verified state only proves the files were valid earlier.
 	// Revalidate before the first raw-delete batch of every invocation, including
 	// recovery after a restart, so missing or changed archives cannot lose data.
-	m.reportProgress(ctx, run.ID, usagearchive.StatusDeleting, usagearchive.ProgressCleanupRevalidating, 0, int64(len(status.Segments)), "segments")
+	m.reportProgress(ctx, activeRunID, usagearchive.StatusDeleting, usagearchive.ProgressCleanupRevalidating, 0, int64(len(status.Segments)), "segments")
 	if err := m.callTestHook("cleanup_revalidation_started"); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusDeleting, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 	}
 	if err := m.verifyManifest(ctx, run, status.Segments, func(completed, total int64) {
-		m.reportProgress(ctx, run.ID, usagearchive.StatusDeleting, usagearchive.ProgressCleanupRevalidating, completed, total, "segments")
+		m.reportProgress(ctx, activeRunID, usagearchive.StatusDeleting, usagearchive.ProgressCleanupRevalidating, completed, total, "segments")
 	}); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusDeleting,
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting,
 			fmt.Errorf("revalidate usage archive before raw cleanup: %w", err))
 	}
-	m.reportProgress(ctx, run.ID, usagearchive.StatusDeleting, usagearchive.ProgressDeletingRecords, run.DeletedEventCount, run.EventCount, "events")
+	m.reportProgress(ctx, activeRunID, usagearchive.StatusDeleting, usagearchive.ProgressDeletingRecords, run.DeletedEventCount, run.EventCount, "events")
 	if err := m.callTestHook("delete_records_started"); err != nil {
-		return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusDeleting, err)
+		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 	}
 	for run.Status == usagearchive.StatusDeleting {
 		if err := ctx.Err(); err != nil {
-			return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusDeleting, err)
+			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 		}
-		result, err := m.store.UsageArchives.DeleteBatch(ctx, run.ID, m.config.DeleteBatchSize, time.Now().UnixMilli())
+		result, err := m.store.UsageArchives.DeleteBatch(ctx, activeRunID, m.config.DeleteBatchSize, time.Now().UnixMilli())
 		if err != nil {
-			return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusDeleting, err)
+			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 		}
 		run = result.Run
 		if !result.Completed {
 			if err := m.callTestHook("delete_batch_committed"); err != nil {
-				return ArchiveStatus{}, m.recordFailure(ctx, run.ID, usagearchive.StatusDeleting, err)
+				return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 			}
 		}
 		if result.Completed {
 			break
 		}
 	}
-	segments, err := m.store.UsageArchives.Segments(ctx, run.ID)
+	segments, err := m.store.UsageArchives.Segments(ctx, activeRunID)
 	if err != nil {
 		return ArchiveStatus{}, err
 	}

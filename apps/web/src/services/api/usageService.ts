@@ -193,6 +193,11 @@ export interface AccountProcessingPolicyPatch {
 }
 
 export interface QuotaCooldownInfo {
+  id?: number;
+  updatedAtMs?: number;
+  accountId?: string;
+  identityConflict?: boolean;
+  earlyRecoveryBlocked?: boolean;
   authFileName: string;
   authIndex?: string;
   accountSnapshot?: string;
@@ -210,11 +215,20 @@ export interface QuotaCooldownsResponse {
   items: QuotaCooldownInfo[];
 }
 
-export interface QuotaCooldownRecoveryRequest {
+export type QuotaCooldownRecoveryRequest = {
   authFileName: string;
   authIndex: string;
   provider: 'codex';
-}
+} & (
+  | { mode?: never }
+  | {
+      mode: 'conditional';
+      expectedCooldownId: number;
+      expectedUpdatedAtMs: number;
+      expectedAccountId?: string;
+      expectedAccountSnapshot?: string;
+    }
+);
 
 export interface QuotaCooldownRecoveryResponse {
   recovered: boolean;
@@ -1041,6 +1055,7 @@ export interface MonitoringAnalyticsInclude {
   hourly_distribution?: boolean;
   model_share?: boolean;
   channel_share?: boolean;
+  provider_stats?: boolean;
   model_stats?: boolean;
   failure_sources?: boolean;
   account_stats?: boolean;
@@ -1637,6 +1652,28 @@ export interface MonitoringAnalyticsChannelShareRow {
   average_latency_ms: number | null;
 }
 
+export interface MonitoringAnalyticsProviderStatRow {
+  provider: string;
+  calls: number;
+  success_calls: number;
+  failure_calls: number;
+  success_rate: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cache_hit_tokens?: number;
+  cache_hit_input_tokens?: number;
+  cache_hit_rate?: number;
+  total_tokens: number;
+  cost: number;
+  average_latency_ms: number | null;
+  latency_samples?: number;
+  last_seen_ms?: number;
+  models?: MonitoringAnalyticsAccountModelStatRow[];
+}
+
 export interface MonitoringAnalyticsFailureSourceRow {
   source?: string;
   source_hash: string;
@@ -2126,6 +2163,17 @@ export interface MonitoringAnalyticsCoverage {
   comparison_max_deleted_timestamp_ms?: number;
   auxiliary_ranges?: MonitoringAnalyticsCoverageRange[];
   fidelity_limitations: string[];
+  pricing_unavailable?: boolean;
+  pricing_degraded_reason?: string;
+  pricing_degraded_detail?: string;
+  pricing_affected_from_ms?: number;
+  pricing_affected_to_ms?: number;
+  pricing_affected_models?: string[];
+  comparison_pricing_unavailable?: boolean;
+  comparison_degraded_reason?: string;
+  comparison_degraded_detail?: string;
+  comparison_affected_from_ms?: number;
+  comparison_affected_to_ms?: number;
 }
 
 export interface MonitoringAnalyticsResponse {
@@ -2141,6 +2189,7 @@ export interface MonitoringAnalyticsResponse {
   model_share?: MonitoringAnalyticsModelShareRow[];
   model_stats?: MonitoringAnalyticsModelStat[];
   channel_share?: MonitoringAnalyticsChannelShareRow[];
+  provider_stats?: MonitoringAnalyticsProviderStatRow[];
   failure_sources?: MonitoringAnalyticsFailureSourceRow[];
   account_stats?: MonitoringAnalyticsAccountStatRow[];
   credential_stats?: MonitoringAnalyticsCredentialStatRow[];
@@ -2187,9 +2236,23 @@ const authHeaders = (managementKey?: string) =>
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object';
 
+const parseJsonRecord = (value: unknown): Record<string, unknown> | null => {
+  if (isRecord(value)) return value;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
 const readUsageServiceErrorCode = (value: unknown): string => {
-  if (!isRecord(value) || typeof value.code !== 'string') return '';
-  return USAGE_SERVICE_ERROR_CODES.has(value.code) ? value.code : '';
+  const record = parseJsonRecord(value);
+  if (!record || typeof record.code !== 'string') return '';
+  return USAGE_SERVICE_ERROR_CODES.has(record.code) ? record.code : '';
 };
 
 const fallbackUsageServiceCodeByStatus = (status?: number): string => {
@@ -2205,7 +2268,8 @@ const fallbackUsageServiceCodeByStatus = (status?: number): string => {
   }
 };
 
-export const getUsageServiceErrorCode = (error: unknown): string => {
+const extractUsageServiceErrorCode = (error: unknown, depth: number): string => {
+  if (depth > 2) return '';
   if (axios.isAxiosError(error)) {
     return (
       readUsageServiceErrorCode(error.response?.data) ||
@@ -2213,16 +2277,45 @@ export const getUsageServiceErrorCode = (error: unknown): string => {
     );
   }
 
-  if (!isRecord(error)) return '';
-  const code = typeof error.code === 'string' ? error.code : '';
-  if (USAGE_SERVICE_ERROR_CODES.has(code)) return code;
-  return readUsageServiceErrorCode(error.data) || readUsageServiceErrorCode(error.details);
+  const record = parseJsonRecord(error);
+  if (!record) return '';
+  const directCode = typeof record.code === 'string' ? record.code : '';
+  if (USAGE_SERVICE_ERROR_CODES.has(directCode)) return directCode;
+
+  const nestedPayloadCode =
+    readUsageServiceErrorCode(record.data) || readUsageServiceErrorCode(record.details);
+  if (nestedPayloadCode) return nestedPayloadCode;
+
+  if (isRecord(record.response)) {
+    const responseCode =
+      readUsageServiceErrorCode(record.response.data) ||
+      fallbackUsageServiceCodeByStatus(
+        typeof record.response.status === 'number' ? record.response.status : undefined
+      );
+    if (responseCode) return responseCode;
+  }
+
+  if (record.name === 'UsageServiceApiError') {
+    const statusCode = fallbackUsageServiceCodeByStatus(
+      typeof record.status === 'number' ? record.status : undefined
+    );
+    if (statusCode) return statusCode;
+  }
+
+  if ('cause' in record && record.cause !== undefined) {
+    return extractUsageServiceErrorCode(record.cause, depth + 1);
+  }
+  return '';
 };
 
+export const getUsageServiceErrorCode = (error: unknown): string =>
+  extractUsageServiceErrorCode(error, 0);
+
 const readUsageServiceErrorMessage = (value: unknown): string => {
-  if (!isRecord(value)) return '';
-  if (typeof value.error === 'string') return value.error;
-  if (typeof value.message === 'string') return value.message;
+  const record = parseJsonRecord(value);
+  if (!record) return '';
+  if (typeof record.error === 'string') return record.error;
+  if (typeof record.message === 'string') return record.message;
   return '';
 };
 

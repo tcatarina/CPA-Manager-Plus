@@ -449,3 +449,105 @@ func TestReaderClassifiesSnapshotErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestReaderPreservesCoreMetricsOnModelIdentityMismatch(t *testing.T) {
+	ctx := context.Background()
+	db, sqlDB := newReaderTestStoreWithDB(t)
+	reader := New(db, true)
+
+	fromMS := int64(1_800_000_000_000)
+	toMS := fromMS + 2*hourMS
+	if _, err := db.InsertEvents(ctx, []usage.Event{readerEvent("event-mismatch", fromMS+1000, "gpt-5.6-sol", false, 12, 8, nil)}); err != nil {
+		t.Fatal(err)
+	}
+	catchUpReaderRollup(t, ctx, db)
+
+	if _, err := sqlDB.ExecContext(
+		ctx,
+		`update usage_hourly_aggregate_v1 set model = 'gpt-5.6-sol-tw', billing_model = 'gpt-5.6-sol-tw' where model = 'gpt-5.6-sol'`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	filter := store.AnalyticsFilter{FromMS: fromMS, ToMS: toMS, IncludeFailed: true}
+	snapshot, ok := reader.LoadAnalytics(ctx, filter, "hour", time.UTC, true)
+	if ok {
+		t.Fatal("expected pricing-incomplete snapshot to report ok=false")
+	}
+	if !errors.Is(snapshot.ReadError, store.ErrUsagePricingCoverageIncomplete) {
+		t.Fatalf("expected ErrUsagePricingCoverageIncomplete, got: %v", snapshot.ReadError)
+	}
+	if !snapshot.CoreAvailable {
+		t.Fatal("expected CoreAvailable=true when core hourly aggregates were loaded cleanly")
+	}
+	if snapshot.Aggregate.TotalCalls != 1 || snapshot.Aggregate.TotalTokens != 20 {
+		t.Fatalf("unexpected core aggregate: %#v", snapshot.Aggregate)
+	}
+	if len(snapshot.ModelStats) != 1 || snapshot.ModelStats[0].Model != "gpt-5.6-sol-tw" {
+		t.Fatalf("unexpected core model stats: %#v", snapshot.ModelStats)
+	}
+	if snapshot.CoverageDiagnostic.Reason != "model_identity_mismatch" {
+		t.Fatalf("diagnostic reason = %q, want model_identity_mismatch", snapshot.CoverageDiagnostic.Reason)
+	}
+	if snapshot.CoverageDiagnostic.AffectedFromMS != fromMS || snapshot.CoverageDiagnostic.AffectedToMS != fromMS+hourMS {
+		t.Fatalf("diagnostic affected range = [%d, %d), want [%d, %d)",
+			snapshot.CoverageDiagnostic.AffectedFromMS, snapshot.CoverageDiagnostic.AffectedToMS, fromMS, fromMS+hourMS)
+	}
+	if !reflect.DeepEqual(snapshot.CoverageDiagnostic.AffectedModels, []string{"gpt-5.6-sol", "gpt-5.6-sol-tw"}) {
+		t.Fatalf("diagnostic affected models = %#v", snapshot.CoverageDiagnostic.AffectedModels)
+	}
+
+	timeline, timelineOK := reader.AnalyticsTimeline(ctx, snapshot, "hour", time.UTC)
+	if !timelineOK {
+		t.Fatal("expected core timeline to remain available in degraded mode")
+	}
+	if len(timeline) != 1 || timeline[0].Calls != 1 || timeline[0].Tokens != 20 {
+		t.Fatalf("unexpected degraded core timeline: %#v", timeline)
+	}
+}
+
+func TestReaderDashboardTimelineRejectsDegradedOrErrorSnapshots(t *testing.T) {
+	ctx := context.Background()
+	db, sqlDB := newReaderTestStoreWithDB(t)
+	fromMS := int64(1_800_000_000_000)
+	toMS := fromMS + hourMS
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"gpt-5.6-sol": {Prompt: 2, Completion: 8},
+	}); err != nil {
+		t.Fatalf("save prices: %v", err)
+	}
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		readerEvent("dashboard-degraded", fromMS+1_000, "gpt-5.6-sol", false, 1, 20, nil),
+	}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	catchUpReaderRollup(t, ctx, db)
+	if _, err := sqlDB.ExecContext(ctx, `
+		update usage_hourly_aggregate_v1
+		set model = 'gpt-5.6-sol-tw', billing_model = 'gpt-5.6-sol-tw'
+		where model = 'gpt-5.6-sol'
+	`); err != nil {
+		t.Fatalf("corrupt aggregate model identity: %v", err)
+	}
+
+	reader := New(db, true)
+	filter := store.AnalyticsFilter{FromMS: fromMS, ToMS: toMS, IncludeFailed: true}
+	snapshot, ok := reader.LoadAnalytics(ctx, filter, "hour", time.UTC, true)
+	if ok {
+		t.Fatal("expected degraded LoadAnalytics snapshot to report ok=false")
+	}
+	if snapshot.dashboardTimelineReady {
+		t.Fatal("expected dashboardTimelineReady=false on degraded snapshot")
+	}
+	if _, timelineOK := reader.DashboardTimeline(ctx, snapshot, fromMS, toMS); timelineOK {
+		t.Fatal("expected DashboardTimeline=false on degraded snapshot")
+	}
+
+	synthetic := Snapshot{
+		ReadError:              store.ErrUsagePricingCoverageIncomplete,
+		dashboardTimelineReady: true,
+	}
+	if _, timelineOK := reader.DashboardTimeline(ctx, synthetic, fromMS, toMS); timelineOK {
+		t.Fatal("expected DashboardTimeline=false when snapshot.ReadError != nil")
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagearchive"
@@ -2732,4 +2733,818 @@ func TestUsageArchivePreflightRejectsLegacyNoncanonicalEventHash(t *testing.T) {
 
 func TestUsageArchiveVerificationRejectsLegacyNoncanonicalEventHashBeforeRawDelete(t *testing.T) {
 	TestUsageArchivePreflightRejectsLegacyNoncanonicalEventHash(t)
+}
+
+func TestUsageArchiveMarkVerifiedFailurePreservesRunIDAndRecordsError(t *testing.T) {
+	service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+	ctx := context.Background()
+	insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+	catchUpUsageAggregate(t, st)
+
+	created, err := service.CreateArchive(ctx, 2_500)
+	if err != nil {
+		t.Fatalf("create archive: %v", err)
+	}
+	if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+		t.Fatalf("archive run: %v", err)
+	}
+
+	// Corrupt hourly aggregate revision so verifyManifest passes and MarkVerified fails.
+	if _, err := rawDB.ExecContext(ctx, `update usage_hourly_aggregate_state set
+		structure_revision = 'stale-revision'
+		where aggregate_name = ?`, usageaggregate.AggregateName); err != nil {
+		t.Fatalf("set stale structure revision: %v", err)
+	}
+
+	_, err = service.VerifyArchive(ctx, created.Run.ID)
+	if err == nil {
+		t.Fatal("VerifyArchive succeeded with stale revision, want error")
+	}
+	if !errors.Is(err, ErrArchiveCoverageIncomplete) {
+		t.Fatalf("VerifyArchive error = %v, want ErrArchiveCoverageIncomplete", err)
+	}
+	if strings.Contains(err.Error(), "usage archive run not found") || strings.Contains(err.Error(), "record usage archive failure") {
+		t.Fatalf("VerifyArchive error clobbered run ID during failure recording: %v", err)
+	}
+
+	persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatalf("load persisted run: %v", err)
+	}
+	if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusVerifying {
+		t.Fatalf("persisted run = status:%q resume:%q, want failed/verifying", persisted.Status, persisted.ResumeStatus)
+	}
+	if !strings.Contains(persisted.LastError, "incompatible structure revision") {
+		t.Fatalf("persisted last_error = %q, want real coverage diagnostic", persisted.LastError)
+	}
+	if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+		t.Fatalf("maintenance lock after recorded failure: locked=%v err=%v, want released", locked, err)
+	}
+}
+
+func TestUsageArchiveRecordSegmentAndMarkArchivedFailuresPreserveRunID(t *testing.T) {
+	t.Run("RecordSegment failure", func(t *testing.T) {
+		service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		catchUpUsageAggregate(t, st)
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+
+		// Delete a raw event right after the segment file is written and before RecordSegment runs.
+		service.archive.testHook = func(point string) error {
+			if point == "segment_published" {
+				_, err := rawDB.ExecContext(ctx, `delete from usage_events where id = 1`)
+				return err
+			}
+			return nil
+		}
+
+		_, err = service.ResumeArchive(ctx, created.Run.ID)
+		if err == nil {
+			t.Fatal("ResumeArchive succeeded after RecordSegment mismatch, want error")
+		}
+		if !errors.Is(err, ErrArchiveCoverageIncomplete) {
+			t.Fatalf("ResumeArchive error = %v, want ErrArchiveCoverageIncomplete", err)
+		}
+		if strings.Contains(err.Error(), "usage archive run not found") || strings.Contains(err.Error(), "record usage archive failure") {
+			t.Fatalf("ResumeArchive error clobbered run ID during RecordSegment failure recording: %v", err)
+		}
+
+		persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("load persisted run: %v", err)
+		}
+		if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusArchiving {
+			t.Fatalf("persisted run = status:%q resume:%q, want failed/archiving", persisted.Status, persisted.ResumeStatus)
+		}
+		if strings.TrimSpace(persisted.LastError) == "" {
+			t.Fatal("persisted last_error is empty after RecordSegment failure")
+		}
+	})
+
+	t.Run("MarkArchived failure", func(t *testing.T) {
+		service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		catchUpUsageAggregate(t, st)
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+
+		// Desynchronize archived_event_count right after manifest publication so MarkArchived fails.
+		service.archive.testHook = func(point string) error {
+			if point == "manifest_published" {
+				_, err := rawDB.ExecContext(ctx, `update usage_archive_runs set archived_event_count = 0 where id = ?`, created.Run.ID)
+				return err
+			}
+			return nil
+		}
+
+		_, err = service.ResumeArchive(ctx, created.Run.ID)
+		if err == nil {
+			t.Fatal("ResumeArchive succeeded after MarkArchived failure, want error")
+		}
+		if !errors.Is(err, ErrArchiveCoverageIncomplete) {
+			t.Fatalf("ResumeArchive error = %v, want ErrArchiveCoverageIncomplete", err)
+		}
+		if strings.Contains(err.Error(), "usage archive run not found") || strings.Contains(err.Error(), "record usage archive failure") {
+			t.Fatalf("ResumeArchive error clobbered run ID during MarkArchived failure recording: %v", err)
+		}
+
+		persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("load persisted run: %v", err)
+		}
+		if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusArchiving {
+			t.Fatalf("persisted run = status:%q resume:%q, want failed/archiving", persisted.Status, persisted.ResumeStatus)
+		}
+		if !strings.Contains(persisted.LastError, "archive is not complete") {
+			t.Fatalf("persisted last_error = %q, want archive is not complete", persisted.LastError)
+		}
+	})
+}
+
+func TestUsageArchiveRecoveryFromStuckVerifyingAfterCacheAccountingMigration(t *testing.T) {
+	service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+	ctx := context.Background()
+
+	events := archiveTestServiceEvents(3)
+	events[0].Provider = "anthropic"
+	events[0].ExecutorType = "ClaudeExecutor"
+	events[0].Model = "claude-sonnet-4"
+	events[0].InputTokens = 100
+	events[0].CacheReadTokens = 30
+	events[0].CachedTokens = 30
+	events[0].TotalTokens = 150
+	events[0].RawJSON = `{"tokens":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":30,"total_tokens":150}}`
+	insertArchiveTestEvents(t, st, events)
+
+	// Force event 1 through a real usage_cache_accounting_v2 migration so hourly aggregate
+	// receives the production :cache-accounting-v2-<startedAtMS>-<targetEventID> suffix.
+	if _, err := rawDB.ExecContext(ctx, `update usage_events set
+		cache_input_mode = '',
+		normalized_uncached_input_tokens = null,
+		normalized_total_input_tokens = null,
+		normalized_cache_read_tokens = null,
+		normalized_cache_creation_tokens = null
+	where id = 1`); err != nil {
+		t.Fatalf("seed pre-migration row: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `update usage_data_migrations set
+		status = 'discovering', last_event_id = 0, target_event_id = 0,
+		processed_rows = 0, changed_rows = 0, applied_rows = 0,
+		started_at_ms = null, updated_at_ms = 0, finished_at_ms = null, last_error = null
+	where name = ?`, datamigration.UsageCacheAccountingMigrationName); err != nil {
+		t.Fatalf("reset migration state: %v", err)
+	}
+
+	discovered, err := st.DiscoverUsageCacheAccounting(ctx)
+	if err != nil {
+		t.Fatalf("discover cache accounting migration: %v", err)
+	}
+	if discovered.Status != datamigration.StatusPending {
+		t.Fatalf("discovered migration = %#v, want pending", discovered)
+	}
+	var migrationState store.DataMigrationState
+	for attempt := range 20 {
+		result, err := st.RunUsageCacheAccountingBatch(ctx, 10)
+		if err != nil {
+			t.Fatalf("run migration batch %d: %v", attempt+1, err)
+		}
+		migrationState = result.State
+		if result.Completed {
+			break
+		}
+	}
+	if migrationState.Status != datamigration.StatusCompleted || migrationState.ChangedRows == 0 {
+		t.Fatalf("migration did not complete with changes: %#v", migrationState)
+	}
+
+	catchUpUsageAggregate(t, st)
+
+	aggregateState, err := st.UsageHourlyAggregateState(ctx)
+	if err != nil {
+		t.Fatalf("read hourly aggregate state: %v", err)
+	}
+	wantMarker := usageaggregate.CacheAccountingV2RevisionMarker(migrationState.StartedAtMS, migrationState.TargetEventID)
+	if !strings.HasSuffix(aggregateState.StructureRevision, wantMarker) {
+		t.Fatalf("aggregate revision = %q, want suffix %q", aggregateState.StructureRevision, wantMarker)
+	}
+
+	// Maintenance status must report hourly aggregate ready and complete.
+	maintenance, err := service.MaintenanceStatus(ctx)
+	if err != nil {
+		t.Fatalf("MaintenanceStatus: %v", err)
+	}
+	if !maintenance.Readiness.MigrationReady || !maintenance.Readiness.HourlyAggregateReady || !maintenance.HourlyAggregateCoverage.Complete {
+		t.Fatalf("maintenance status after cache-accounting-v2 migration = %#v, want ready and complete", maintenance)
+	}
+
+	// Create and archive a retention run covering events 1..2 (leaving event 3 hot),
+	// then leave it stuck in verifying with empty last_error to simulate #1127.
+	created, err := service.CreateRetentionArchive(ctx, 2_500)
+	if err != nil {
+		t.Fatalf("create retention archive: %v", err)
+	}
+	if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+		t.Fatalf("archive retention run: %v", err)
+	}
+	stuck, err := st.UsageArchives.BeginVerification(ctx, created.Run.ID, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatalf("simulate stuck verifying run: %v", err)
+	}
+	if stuck.Status != usagearchive.StatusVerifying || stuck.LastError != "" {
+		t.Fatalf("stuck run = %#v, want verifying with empty last_error", stuck)
+	}
+
+	// Resuming the stuck verifying run must verify cleanly and progress through bounded deletion.
+	verified, err := service.ResumeArchive(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatalf("resume stuck verifying run: %v", err)
+	}
+	if verified.Run.Status != usagearchive.StatusVerified {
+		t.Fatalf("resumed run status = %q, want %q", verified.Run.Status, usagearchive.StatusVerified)
+	}
+
+	completed, err := service.DeleteArchive(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatalf("delete verified archive run: %v", err)
+	}
+	if completed.Run.Status != usagearchive.StatusCompleted || completed.Run.DeletedEventCount != 2 {
+		t.Fatalf("completed run = %#v, want completed with 2 deleted events", completed.Run)
+	}
+	remaining, err := st.UsageEvents.Count(ctx)
+	if err != nil {
+		t.Fatalf("count remaining raw events: %v", err)
+	}
+	if remaining != 1 {
+		t.Fatalf("remaining raw events = %d, want 1 hot event", remaining)
+	}
+}
+
+func TestUsageMaintenanceStatusReadyAfterCompletedCacheAccountingMigration(t *testing.T) {
+	const (
+		rebuildHex  = "0123456789abcdef0123456789abcdef"
+		startedAtMS = int64(1700000000000)
+		targetID    = int64(2)
+	)
+	marker := usageaggregate.CacheAccountingV2RevisionMarker(startedAtMS, targetID)
+
+	for _, tc := range []struct {
+		name            string
+		revision        string
+		migrationStatus string
+		startedAtMS     int64
+		targetEventID   int64
+		wantReady       bool
+	}{
+		{
+			name:            "completed migration suffix",
+			revision:        usageaggregate.StructureRevision + marker,
+			migrationStatus: datamigration.StatusCompleted,
+			startedAtMS:     startedAtMS,
+			targetEventID:   targetID,
+			wantReady:       true,
+		},
+		{
+			name:            "chained rebuild plus completed migration suffix",
+			revision:        usageaggregate.StructureRevision + ":rebuild-" + rebuildHex + marker,
+			migrationStatus: datamigration.StatusCompleted,
+			startedAtMS:     startedAtMS,
+			targetEventID:   targetID,
+			wantReady:       true,
+		},
+		{
+			name:            "uncompleted migration suffix rejected",
+			revision:        usageaggregate.StructureRevision + marker,
+			migrationStatus: datamigration.StatusRunning,
+			startedAtMS:     startedAtMS,
+			targetEventID:   targetID,
+			wantReady:       false,
+		},
+		{
+			name:            "mismatched migration metadata rejected",
+			revision:        usageaggregate.StructureRevision + marker,
+			migrationStatus: datamigration.StatusCompleted,
+			startedAtMS:     startedAtMS + 1,
+			targetEventID:   targetID,
+			wantReady:       false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+			ctx := context.Background()
+			insertArchiveTestEvents(t, st, archiveTestServiceEvents(2))
+			catchUpUsageAggregate(t, st)
+
+			if _, err := rawDB.ExecContext(ctx, `update usage_data_migrations set
+				status = ?, started_at_ms = ?, target_event_id = ?, last_event_id = ?
+			where name = ?`, tc.migrationStatus, tc.startedAtMS, tc.targetEventID, tc.targetEventID, datamigration.UsageCacheAccountingMigrationName); err != nil {
+				t.Fatalf("update migration state: %v", err)
+			}
+			if _, err := rawDB.ExecContext(ctx, `update usage_hourly_aggregate_state set
+				structure_revision = ?, status = 'ready', coverage_event_id = target_event_id
+			where aggregate_name = ?`, tc.revision, usageaggregate.AggregateName); err != nil {
+				t.Fatalf("update aggregate revision: %v", err)
+			}
+
+			status, err := service.MaintenanceStatus(ctx)
+			if err != nil {
+				t.Fatalf("MaintenanceStatus: %v", err)
+			}
+			if status.Readiness.HourlyAggregateReady != tc.wantReady {
+				t.Fatalf("HourlyAggregateReady = %v, want %v (status=%#v)", status.Readiness.HourlyAggregateReady, tc.wantReady, status)
+			}
+			if status.HourlyAggregateCoverage.Complete != tc.wantReady {
+				t.Fatalf("HourlyAggregateCoverage.Complete = %v, want %v (status=%#v)", status.HourlyAggregateCoverage.Complete, tc.wantReady, status)
+			}
+		})
+	}
+}
+
+func TestUsageArchiveAndMaintenanceStatusSurviveNoOpSemanticsRediscovery(t *testing.T) {
+	insertNoOpRediscoveryHotEvent := func(t *testing.T, ctx context.Context, rawDB *sql.DB) {
+		t.Helper()
+		if _, err := rawDB.ExecContext(ctx, `insert into usage_events (
+			event_hash, timestamp_ms, timestamp, provider, executor_type, model,
+			cache_input_mode, input_tokens, output_tokens, reasoning_tokens,
+			cached_tokens, cache_tokens, cache_read_tokens, cache_creation_tokens,
+			normalized_uncached_input_tokens, normalized_total_input_tokens,
+			normalized_cache_read_tokens, normalized_cache_creation_tokens,
+			total_tokens, raw_json, created_at_ms
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			canonicalArchiveTestHash("service-noop-rediscovery-hot-event"),
+			int64(4_000),
+			"1970-01-01T00:00:04Z",
+			"workbuddy",
+			"executorAdapter",
+			"Deepseek-V4.1-Flash",
+			"separate_from_input",
+			int64(233705),
+			int64(1148),
+			int64(458),
+			int64(232576),
+			int64(0),
+			int64(232576),
+			int64(0),
+			int64(233705),
+			int64(466281),
+			int64(232576),
+			int64(0),
+			int64(234854),
+			`{"tokens":{"input_tokens":233705,"output_tokens":1148,"reasoning_tokens":458,"cached_tokens":232576,"cache_read_tokens":232576,"cache_creation_tokens":0,"total_tokens":234854},"accounting_version":2,"token_breakdown":{"schema_version":2,"quality":"complete","total_tokens":234853,"input":{"total_tokens":233705,"uncached_tokens":1129,"cache_read_tokens":232576,"cache_write_tokens":0},"output":{"total_tokens":1148,"non_reasoning_tokens":690,"reasoning_tokens":458},"unclassified_tokens":0}}`,
+			int64(4_000),
+		); err != nil {
+			t.Fatalf("insert no-op rediscovery hot event: %v", err)
+		}
+	}
+
+	runMigration := func(t *testing.T, ctx context.Context, st *store.Store) store.DataMigrationState {
+		t.Helper()
+		var state store.DataMigrationState
+		for attempt := range 20 {
+			result, err := st.RunUsageCacheAccountingBatch(ctx, 10)
+			if err != nil {
+				t.Fatalf("run migration batch %d: %v", attempt+1, err)
+			}
+			state = result.State
+			if result.Completed {
+				return state
+			}
+		}
+		t.Fatalf("migration did not complete: %#v", state)
+		return state
+	}
+
+	assertReadyAndRunPartialArchive := func(t *testing.T, ctx context.Context, service *Service, st *store.Store) {
+		t.Helper()
+		maintenance, err := service.MaintenanceStatus(ctx)
+		if err != nil {
+			t.Fatalf("MaintenanceStatus: %v", err)
+		}
+		if !maintenance.Readiness.MigrationReady || !maintenance.Readiness.HourlyAggregateReady || !maintenance.HourlyAggregateCoverage.Complete {
+			t.Fatalf("maintenance status after no-op rediscovery = %#v, want ready and complete", maintenance)
+		}
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+		if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("archive run: %v", err)
+		}
+		verified, err := service.VerifyArchive(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("verify archive after no-op rediscovery: %v", err)
+		}
+		if verified.Run.Status != usagearchive.StatusVerified {
+			t.Fatalf("verified status = %q, want %q", verified.Run.Status, usagearchive.StatusVerified)
+		}
+		completed, err := service.DeleteArchive(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("delete archive after no-op rediscovery: %v", err)
+		}
+		if completed.Run.Status != usagearchive.StatusCompleted || completed.Run.DeletedEventCount != 2 {
+			t.Fatalf("completed run = %#v, want completed with 2 deleted events", completed.Run)
+		}
+		remaining, err := st.UsageEvents.Count(ctx)
+		if err != nil {
+			t.Fatalf("count remaining raw events: %v", err)
+		}
+		if remaining != 2 {
+			t.Fatalf("remaining raw events = %d, want 2 hot events", remaining)
+		}
+	}
+
+	t.Run("mutating pass followed by no-op semantics rediscovery", func(t *testing.T) {
+		service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+
+		events := archiveTestServiceEvents(3)
+		events[0].Provider = "anthropic"
+		events[0].ExecutorType = "ClaudeExecutor"
+		events[0].Model = "claude-sonnet-4"
+		events[0].InputTokens = 100
+		events[0].CacheReadTokens = 30
+		events[0].CachedTokens = 30
+		events[0].TotalTokens = 150
+		events[0].RawJSON = `{"tokens":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":30,"total_tokens":150}}`
+		insertArchiveTestEvents(t, st, events)
+
+		if _, err := rawDB.ExecContext(ctx, `update usage_events set
+			cache_input_mode = '',
+			normalized_uncached_input_tokens = null,
+			normalized_total_input_tokens = null,
+			normalized_cache_read_tokens = null,
+			normalized_cache_creation_tokens = null
+		where id = 1`); err != nil {
+			t.Fatalf("seed pre-migration row: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `update usage_data_migrations set
+			status = 'discovering', last_event_id = 0, target_event_id = 0,
+			processed_rows = 0, changed_rows = 0, applied_rows = 0,
+			started_at_ms = null, updated_at_ms = 0, finished_at_ms = null, last_error = null
+		where name = ?`, datamigration.UsageCacheAccountingMigrationName); err != nil {
+			t.Fatalf("reset migration state: %v", err)
+		}
+
+		if _, err := st.DiscoverUsageCacheAccounting(ctx); err != nil {
+			t.Fatalf("discover pass 1: %v", err)
+		}
+		pass1 := runMigration(t, ctx, st)
+		if pass1.ChangedRows == 0 {
+			t.Fatalf("pass 1 changed rows = 0, want > 0")
+		}
+
+		insertNoOpRediscoveryHotEvent(t, ctx, rawDB)
+		if _, err := rawDB.ExecContext(ctx, `insert into settings(key, value, updated_at_ms) values (?, '2', 1)
+			on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+			datamigration.UsageCacheAccountingSemanticsRevisionKey); err != nil {
+			t.Fatalf("set semantics revision 2: %v", err)
+		}
+		if _, err := st.DiscoverUsageCacheAccounting(ctx); err != nil {
+			t.Fatalf("discover pass 2: %v", err)
+		}
+		pass2 := runMigration(t, ctx, st)
+		if pass2.ChangedRows != 0 {
+			t.Fatalf("pass 2 changed rows = %d, want 0", pass2.ChangedRows)
+		}
+
+		catchUpUsageAggregate(t, st)
+		assertReadyAndRunPartialArchive(t, ctx, service, st)
+	})
+
+	t.Run("pre-fix marked DB followed by no-op semantics rediscovery", func(t *testing.T) {
+		service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		insertNoOpRediscoveryHotEvent(t, ctx, rawDB)
+
+		const (
+			legacyStartedAtMS = int64(1700000000000)
+			legacyTargetID    = int64(3)
+		)
+		legacyRev := usageaggregate.StructureRevision + usageaggregate.CacheAccountingV2RevisionMarker(
+			legacyStartedAtMS,
+			legacyTargetID,
+		)
+		if _, err := rawDB.ExecContext(ctx, `update usage_data_migrations set
+			status = ?, last_event_id = ?, target_event_id = ?,
+			processed_rows = 3, changed_rows = 1, applied_rows = 1,
+			started_at_ms = ?, updated_at_ms = ?, finished_at_ms = ?, last_error = null
+		where name = ?`,
+			datamigration.StatusCompleted, legacyTargetID, legacyTargetID,
+			legacyStartedAtMS, legacyStartedAtMS, legacyStartedAtMS, datamigration.UsageCacheAccountingMigrationName,
+		); err != nil {
+			t.Fatalf("seed legacy completed migration: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `update usage_hourly_aggregate_state set structure_revision = ?
+			where aggregate_name = ?`, legacyRev, usageaggregate.AggregateName); err != nil {
+			t.Fatalf("seed legacy aggregate revision: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `delete from settings where key = ?`,
+			datamigration.UsageCacheAccountingAggregateRevisionKey); err != nil {
+			t.Fatalf("clear aggregate revision setting: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `insert into settings(key, value, updated_at_ms) values (?, '2', 1)
+			on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+			datamigration.UsageCacheAccountingSemanticsRevisionKey); err != nil {
+			t.Fatalf("set semantics revision 2: %v", err)
+		}
+
+		if _, err := st.DiscoverUsageCacheAccounting(ctx); err != nil {
+			t.Fatalf("discover pre-fix DB rediscovery: %v", err)
+		}
+		pass := runMigration(t, ctx, st)
+		if pass.ChangedRows != 0 {
+			t.Fatalf("pass changed rows = %d, want 0", pass.ChangedRows)
+		}
+
+		catchUpUsageAggregate(t, st)
+		assertReadyAndRunPartialArchive(t, ctx, service, st)
+	})
+}
+
+func TestUsageArchiveBeginDeleteFailureRecordsErrorOnlyWhenAlreadyDeleting(t *testing.T) {
+	t.Run("persisted StatusDeleting records failure and releases lock on BeginDelete readiness failure", func(t *testing.T) {
+		service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		catchUpUsageAggregate(t, st)
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+		if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("archive run: %v", err)
+		}
+		if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("verify archive: %v", err)
+		}
+		deleting, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("enter deleting state: %v", err)
+		}
+		if deleting.Status != usagearchive.StatusDeleting {
+			t.Fatalf("deleting status = %q, want %q", deleting.Status, usagearchive.StatusDeleting)
+		}
+		if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || !locked {
+			t.Fatalf("maintenance lock before re-entry: locked=%v err=%v, want locked", locked, err)
+		}
+
+		// Break delete readiness before resuming the active deleting run.
+		if _, err := rawDB.ExecContext(ctx, `update usage_hourly_aggregate_state set
+			structure_revision = 'stale-revision'
+			where aggregate_name = ?`, usageaggregate.AggregateName); err != nil {
+			t.Fatalf("set stale structure revision: %v", err)
+		}
+
+		_, err = service.ResumeArchive(ctx, created.Run.ID)
+		if !errors.Is(err, ErrArchiveCoverageIncomplete) {
+			t.Fatalf("ResumeArchive error = %v, want ErrArchiveCoverageIncomplete", err)
+		}
+		if strings.Contains(err.Error(), "usage archive run not found") || strings.Contains(err.Error(), "record usage archive failure") {
+			t.Fatalf("ResumeArchive error clobbered run ID during failure recording: %v", err)
+		}
+
+		persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("load persisted run: %v", err)
+		}
+		if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusDeleting {
+			t.Fatalf("persisted run = status:%q resume:%q, want failed/deleting", persisted.Status, persisted.ResumeStatus)
+		}
+		if !strings.Contains(persisted.LastError, "incompatible structure revision") {
+			t.Fatalf("persisted last_error = %q, want incompatible structure revision diagnostic", persisted.LastError)
+		}
+		if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+			t.Fatalf("maintenance lock after recorded failure: locked=%v err=%v, want released", locked, err)
+		}
+	})
+
+	t.Run("StatusVerified preserves verified status on BeginDelete readiness failure", func(t *testing.T) {
+		service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		catchUpUsageAggregate(t, st)
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+		if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("archive run: %v", err)
+		}
+		if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("verify archive: %v", err)
+		}
+
+		if _, err := rawDB.ExecContext(ctx, `update usage_hourly_aggregate_state set
+			structure_revision = 'stale-revision'
+			where aggregate_name = ?`, usageaggregate.AggregateName); err != nil {
+			t.Fatalf("set stale structure revision: %v", err)
+		}
+
+		_, err = service.DeleteArchive(ctx, created.Run.ID)
+		if !errors.Is(err, ErrArchiveCoverageIncomplete) {
+			t.Fatalf("DeleteArchive error = %v, want ErrArchiveCoverageIncomplete", err)
+		}
+
+		persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("load persisted run: %v", err)
+		}
+		if persisted.Status != usagearchive.StatusVerified || persisted.ResumeStatus != "" || persisted.LastError != "" {
+			t.Fatalf("persisted run = %#v, want untouched verified status with empty resume/last_error", persisted)
+		}
+		if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+			t.Fatalf("maintenance lock: locked=%v err=%v, want released", locked, err)
+		}
+	})
+
+	t.Run("persisted StatusDeleting records failure and releases lock when AggregateReadsEnabled is false", func(t *testing.T) {
+		service, st, _, archiveDirectory := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		catchUpUsageAggregate(t, st)
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+		if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("archive run: %v", err)
+		}
+		if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("verify archive: %v", err)
+		}
+		deleting, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("enter deleting state: %v", err)
+		}
+		if deleting.Status != usagearchive.StatusDeleting {
+			t.Fatalf("deleting status = %q, want %q", deleting.Status, usagearchive.StatusDeleting)
+		}
+		if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || !locked {
+			t.Fatalf("maintenance lock before disabled re-entry: locked=%v err=%v, want locked", locked, err)
+		}
+
+		disabledService := New(st, WithArchive(ArchiveConfig{
+			Directory:             archiveDirectory,
+			SegmentEventLimit:     2,
+			DeleteBatchSize:       1,
+			AggregateReadsEnabled: false,
+		}))
+		_, err = disabledService.ResumeArchive(ctx, created.Run.ID)
+		if !errors.Is(err, ErrArchiveDeleteUnavailable) {
+			t.Fatalf("ResumeArchive error = %v, want ErrArchiveDeleteUnavailable", err)
+		}
+
+		persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("load persisted run: %v", err)
+		}
+		if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusDeleting {
+			t.Fatalf("persisted run = status:%q resume:%q, want failed/deleting", persisted.Status, persisted.ResumeStatus)
+		}
+		if !strings.Contains(persisted.LastError, ErrArchiveDeleteUnavailable.Error()) {
+			t.Fatalf("persisted last_error = %q, want %q", persisted.LastError, ErrArchiveDeleteUnavailable.Error())
+		}
+		if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+			t.Fatalf("maintenance lock after disabled re-entry failure: locked=%v err=%v, want released", locked, err)
+		}
+	})
+
+	t.Run("StatusVerified preserves verified status when AggregateReadsEnabled is false", func(t *testing.T) {
+		service, st, _, archiveDirectory := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		catchUpUsageAggregate(t, st)
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+		if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("archive run: %v", err)
+		}
+		if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("verify archive: %v", err)
+		}
+
+		disabledService := New(st, WithArchive(ArchiveConfig{
+			Directory:             archiveDirectory,
+			SegmentEventLimit:     2,
+			DeleteBatchSize:       1,
+			AggregateReadsEnabled: false,
+		}))
+		_, err = disabledService.DeleteArchive(ctx, created.Run.ID)
+		if !errors.Is(err, ErrArchiveDeleteUnavailable) {
+			t.Fatalf("DeleteArchive error = %v, want ErrArchiveDeleteUnavailable", err)
+		}
+
+		persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("load persisted run: %v", err)
+		}
+		if persisted.Status != usagearchive.StatusVerified || persisted.ResumeStatus != "" || persisted.LastError != "" {
+			t.Fatalf("persisted run = %#v, want untouched verified status with empty resume/last_error", persisted)
+		}
+		if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+			t.Fatalf("maintenance lock: locked=%v err=%v, want released", locked, err)
+		}
+	})
+}
+
+func TestUsageArchiveServiceResumeRejectsRawLossBeyondNextBatchWindow(t *testing.T) {
+	for _, mode := range []string{"persisted_deleting_crash_restart", "failed_deleting_retry"} {
+		t.Run(mode, func(t *testing.T) {
+			service, st, rawDB, archiveDirectory := newRawArchiveTestService(t, 3, 1)
+			ctx := context.Background()
+			insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+			catchUpUsageAggregate(t, st)
+
+			created, err := service.CreateArchive(ctx, 4_000)
+			if err != nil {
+				t.Fatalf("create archive: %v", err)
+			}
+			if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+				t.Fatalf("archive run: %v", err)
+			}
+			if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+				t.Fatalf("verify archive: %v", err)
+			}
+
+			if mode == "persisted_deleting_crash_restart" {
+				// Simulate crash directly after committing batch 1 while run remains StatusDeleting.
+				if _, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli()); err != nil {
+					t.Fatalf("begin delete: %v", err)
+				}
+				first, err := st.UsageArchives.DeleteBatch(ctx, created.Run.ID, 1, time.Now().UnixMilli())
+				if err != nil || first.Deleted != 1 || first.Completed || first.Run.Status != usagearchive.StatusDeleting {
+					t.Fatalf("first delete batch = %#v err=%v", first, err)
+				}
+			} else {
+				// Interrupt after batch 1 through the service so run transitions to StatusFailed (ResumeStatus=StatusDeleting).
+				interrupted := errors.New("simulated interruption after delete batch")
+				fired := false
+				service.archive.testHook = func(point string) error {
+					if point == "delete_batch_committed" && !fired {
+						fired = true
+						return interrupted
+					}
+					return nil
+				}
+				if _, err := service.DeleteArchive(ctx, created.Run.ID); !errors.Is(err, interrupted) {
+					t.Fatalf("delete interruption error = %v, want %v", err, interrupted)
+				}
+			}
+
+			// Externally remove raw row id=3, which lies beyond batch 2's DeleteBatchSize=1 window (id=2).
+			if _, err := rawDB.ExecContext(ctx, `delete from usage_events where id = 3`); err != nil {
+				t.Fatalf("delete later raw event: %v", err)
+			}
+
+			restarted := New(st, WithArchive(ArchiveConfig{
+				Directory:             archiveDirectory,
+				SegmentEventLimit:     3,
+				DeleteBatchSize:       1,
+				AggregateReadsEnabled: true,
+			}))
+			if _, err := restarted.ResumeArchive(ctx, created.Run.ID); !errors.Is(err, ErrArchiveCoverageIncomplete) {
+				t.Fatalf("restarted ResumeArchive error = %v, want ErrArchiveCoverageIncomplete", err)
+			}
+
+			persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+			if err != nil {
+				t.Fatalf("reload persisted run: %v", err)
+			}
+			if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusDeleting ||
+				persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 {
+				t.Fatalf("persisted run after rejected resume = status:%q resume:%q deleted:%d last_id:%d, want failed/deleting/1/1",
+					persisted.Status, persisted.ResumeStatus, persisted.DeletedEventCount, persisted.LastDeletedEventID)
+			}
+			var row2Present, deletedRefs int64
+			if err := rawDB.QueryRowContext(ctx, `select
+				(select count(*) from usage_events where id = 2),
+				(select count(*) from usage_archive_event_refs where run_id = ? and raw_deleted_at_ms is not null)`,
+				created.Run.ID,
+			).Scan(&row2Present, &deletedRefs); err != nil {
+				t.Fatalf("inspect post-resume state: %v", err)
+			}
+			if row2Present != 1 || deletedRefs != 1 {
+				t.Fatalf("post-resume state row2Present=%d deletedRefs=%d, want 1/1 (batch 2 must not run)", row2Present, deletedRefs)
+			}
+			if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+				t.Fatalf("maintenance lock after rejected resume: locked=%v err=%v, want false/nil", locked, err)
+			}
+		})
+	}
 }

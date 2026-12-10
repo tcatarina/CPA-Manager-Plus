@@ -1,4 +1,13 @@
-import { useCallback, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -13,6 +22,7 @@ import type { BarSeriesOption, HeatmapSeriesOption, LineSeriesOption } from 'ech
 import type { ComposeOption, ECElementEvent } from 'echarts/core';
 import { EChartsView } from '@/components/charts/EChartsView';
 import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
+import type { MonitoringAnalyticsCoverage } from '@/services/api/usageService';
 import { Button } from '@/components/ui/Button';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
@@ -45,6 +55,7 @@ import {
   summarizeAnomalies,
   anomalyMetricLabelKey,
   DEFAULT_SELECTED_METRICS,
+  formatCostMetricValue,
   formatDateTimeLocalValue,
   formatHeatmapMetricValue,
   formatLocalDateTime,
@@ -55,6 +66,7 @@ import {
   maskApiKeyHash,
   parseDateTimeLocalValue,
   resolveUsageApiKeyLabel,
+  UNAVAILABLE_COST_DISPLAY,
   USAGE_ANALYTICS_TABS,
   USAGE_HEATMAP_METRICS,
   USAGE_HEATMAP_SCALE_MODES,
@@ -100,6 +112,8 @@ import {
   formatUsageDurationMs,
 } from './usageAnalyticsPresentation';
 import styles from './UsageAnalyticsPage.module.scss';
+
+const PricingUnavailableContext = createContext(false);
 
 const trendMetricOptions: Array<{ value: UsageTrendMetricKey; labelKey: string }> = [
   { value: 'requestCount', labelKey: 'usage_analytics.trend_metric_requestCount' },
@@ -339,7 +353,21 @@ const formatDelta = (value: number) => {
   return `${sign}${(value * 100).toFixed(1)}%`;
 };
 
-const formatHeatmapMetricDifference = (metric: UsageHeatmapMetricKey, value: number) => {
+const formatHeatmapMetricDisplay = (
+  metric: UsageHeatmapMetricKey,
+  value: number,
+  pricingUnavailable = false
+) =>
+  metric === 'estimatedCost' && pricingUnavailable
+    ? UNAVAILABLE_COST_DISPLAY
+    : formatHeatmapMetricValue(metric, value);
+
+const formatHeatmapMetricDifference = (
+  metric: UsageHeatmapMetricKey,
+  value: number,
+  pricingUnavailable = false
+) => {
+  if (metric === 'estimatedCost' && pricingUnavailable) return UNAVAILABLE_COST_DISPLAY;
   if (!Number.isFinite(value) || value === 0) return formatHeatmapMetricValue(metric, 0);
   const sign = value > 0 ? '+' : '-';
   return `${sign}${formatHeatmapMetricValue(metric, Math.abs(value))}`;
@@ -348,10 +376,11 @@ const formatHeatmapMetricDifference = (metric: UsageHeatmapMetricKey, value: num
 const formatHeatmapVisualValue = (
   metric: UsageHeatmapMetricKey,
   scaleMode: UsageHeatmapScaleMode,
-  value: number
+  value: number,
+  pricingUnavailable = false
 ) =>
   scaleMode === 'absolute'
-    ? formatHeatmapMetricValue(metric, value)
+    ? formatHeatmapMetricDisplay(metric, value, pricingUnavailable)
     : `${Math.round((Number.isFinite(value) ? value : 0) * 100)}%`;
 
 const heatmapMetricValueFromDatum = (
@@ -403,13 +432,17 @@ const getTooltipOption = (chartTheme: UsageChartTheme) => ({
   },
 });
 
-const getMetricLabel = (key: UsageMetricKey, t: ReturnType<typeof useTranslation>['t']) => {
+const getMetricLabel = (key: UsageMetricKey, t: TFunction) => {
   const metric = USAGE_METRICS.find((item) => item.key === key);
   return metric ? t(metric.labelKey) : key;
 };
 
-const formatTrendMetricValue = (key: UsageTrendMetricKey, value: number) => {
-  if (key === 'estimatedCost') return formatMetricValue('estimatedCost', value);
+const formatTrendMetricValue = (
+  key: UsageTrendMetricKey,
+  value: number,
+  pricingUnavailable = false
+) => {
+  if (key === 'estimatedCost') return formatCostMetricValue(value, pricingUnavailable);
   if (key === 'totalTokens') return formatMetricValue('totalTokens', value);
   return formatMetricValue('requestCount', value);
 };
@@ -498,8 +531,9 @@ const getUsageChartTooltipFormatter =
   (
     timeline: UsageTimelinePoint[],
     locale: string,
-    t: ReturnType<typeof useTranslation>['t'],
-    chartTheme: UsageChartTheme
+    t: TFunction,
+    chartTheme: UsageChartTheme,
+    pricingUnavailable = false
   ) =>
   (params: unknown) => {
     const items = Array.isArray(params) ? params : [params];
@@ -518,7 +552,9 @@ const getUsageChartTooltipFormatter =
         );
         const value =
           metric && typeof entry.data === 'number'
-            ? formatMetricValue(metric.key, entry.data)
+            ? metric.key === 'estimatedCost'
+              ? formatCostMetricValue(entry.data, pricingUnavailable)
+              : formatMetricValue(metric.key, entry.data)
             : String(entry.data ?? '-');
         return tooltipRowHtml(
           chartTheme,
@@ -543,6 +579,7 @@ const buildUsageTrendChartOption = ({
   t,
   chartTheme,
   timeline,
+  pricingUnavailable = false,
 }: {
   compact: boolean;
   locale: string;
@@ -551,6 +588,7 @@ const buildUsageTrendChartOption = ({
   t: ReturnType<typeof useTranslation>['t'];
   chartTheme: UsageChartTheme;
   timeline: UsageTimelinePoint[];
+  pricingUnavailable?: boolean;
 }): UsageTrendChartOption => {
   const selectedLabel = selectedBucket?.label;
   const visibleAxisSet = new Set(metrics.map((metric) => metric.axis));
@@ -632,7 +670,7 @@ const buildUsageTrendChartOption = ({
       borderWidth: 1,
       className: styles.echartsTooltipWrapper,
       confine: true,
-      formatter: getUsageChartTooltipFormatter(timeline, locale, t, chartTheme),
+      formatter: getUsageChartTooltipFormatter(timeline, locale, t, chartTheme, pricingUnavailable),
       padding: 0,
       trigger: 'axis',
     },
@@ -766,10 +804,15 @@ function UsageLineChart({
 }) {
   const { t, i18n } = useTranslation();
   const chartTheme = useUsageChartTheme();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const metrics = useMemo(
     () =>
-      getThemedUsageMetrics(chartTheme).filter((metric) => selectedMetrics.includes(metric.key)),
-    [chartTheme, selectedMetrics]
+      getThemedUsageMetrics(chartTheme).filter(
+        (metric) =>
+          selectedMetrics.includes(metric.key) &&
+          !(pricingUnavailable && metric.key === 'estimatedCost')
+      ),
+    [chartTheme, pricingUnavailable, selectedMetrics]
   );
   const option = useMemo(
     () =>
@@ -778,11 +821,12 @@ function UsageLineChart({
         compact,
         locale: i18n.language,
         metrics,
+        pricingUnavailable,
         selectedBucket,
         t,
         timeline,
       }),
-    [chartTheme, compact, i18n.language, metrics, selectedBucket, t, timeline]
+    [chartTheme, compact, i18n.language, metrics, pricingUnavailable, selectedBucket, t, timeline]
   );
   const handleClick = useCallback(
     (event: ECElementEvent) => {
@@ -794,10 +838,14 @@ function UsageLineChart({
   );
 
   if (timeline.length === 0 || metrics.length === 0) {
+    const emptyMessage =
+      pricingUnavailable && selectedMetrics.includes('estimatedCost') && metrics.length === 0
+        ? t('usage_analytics.pricing_unavailable_short')
+        : t('usage_analytics.empty_title');
     return (
       <div className={styles.chartEmptyInline}>
         <IconInbox size={24} />
-        <span>{t('usage_analytics.empty_title')}</span>
+        <span>{emptyMessage}</span>
       </div>
     );
   }
@@ -821,12 +869,22 @@ function UsageLineChart({
 function CostShareChart({ rows }: { rows: UsageRankRow[] }) {
   const { t } = useTranslation();
   const chartTheme = useUsageChartTheme();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const totalCost = rows.reduce((sum, row) => sum + row.estimatedCost, 0);
   const chartRows = [...rows]
     .filter((row) => row.estimatedCost > 0)
     .sort((left, right) => right.estimatedCost - left.estimatedCost)
     .slice(0, 5);
   const maxCost = Math.max(...chartRows.map((row) => row.estimatedCost), 0);
+
+  if (pricingUnavailable) {
+    return (
+      <div className={styles.chartEmptyInline}>
+        <IconInbox size={24} />
+        <span>{t('usage_analytics.pricing_unavailable_short')}</span>
+      </div>
+    );
+  }
 
   if (totalCost <= 0 || chartRows.length === 0) {
     return (
@@ -891,6 +949,7 @@ function CostShareChart({ rows }: { rows: UsageRankRow[] }) {
 function CostRankChart({ rows, title }: { rows: UsageRankRow[]; title: string }) {
   const { t } = useTranslation();
   const chartTheme = useUsageChartTheme();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const chartRows = useMemo(
     () =>
       [...rows]
@@ -997,6 +1056,15 @@ function CostRankChart({ rows, title }: { rows: UsageRankRow[]; title: string })
     }),
     [chartRows, chartTheme, maxCost, t]
   );
+
+  if (pricingUnavailable) {
+    return (
+      <div className={styles.chartEmptyInline}>
+        <IconInbox size={24} />
+        <span>{t('usage_analytics.pricing_unavailable_short')}</span>
+      </div>
+    );
+  }
 
   if (chartRows.length === 0) {
     return (
@@ -1188,13 +1256,14 @@ function UsageHeatmapChart({
 }) {
   const { t } = useTranslation();
   const chartTheme = useUsageChartTheme();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const hours = Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, '0')}:00`);
   const weekdays = weekdayLabelKeys.map((key) => t(key));
   const data = buildUsageHeatmapChartData(points, metric, scaleMode);
   const maxVisualValue = Math.max(0, ...data.map((point) => point[2]));
   const maxValue = maxVisualValue > 0 ? maxVisualValue : 1;
-  const minLegendLabel = formatHeatmapVisualValue(metric, scaleMode, 0);
-  const maxLegendLabel = formatHeatmapVisualValue(metric, scaleMode, maxValue);
+  const minLegendLabel = formatHeatmapVisualValue(metric, scaleMode, 0, pricingUnavailable);
+  const maxLegendLabel = formatHeatmapVisualValue(metric, scaleMode, maxValue, pricingUnavailable);
   const chartData = data.map((point) => {
     const selected = selectedCell?.hour === point[0] && selectedCell.weekday === point[1];
     return selected
@@ -1229,11 +1298,11 @@ function UsageHeatmapChart({
           `${tooltipRowHtml(
             chartTheme,
             escapeHtml(t(`usage_analytics.heatmap_metric_${metric}`)),
-            escapeHtml(formatHeatmapMetricValue(metric, metricValue))
+            escapeHtml(formatHeatmapMetricDisplay(metric, metricValue, pricingUnavailable))
           )}${tooltipRowHtml(
             chartTheme,
             escapeHtml(t('usage_analytics.heatmap_color_value')),
-            escapeHtml(formatHeatmapVisualValue(metric, scaleMode, visualValue ?? 0))
+            escapeHtml(formatHeatmapVisualValue(metric, scaleMode, visualValue ?? 0, pricingUnavailable))
           )}${tooltipRowHtml(
             chartTheme,
             escapeHtml(t('usage_analytics.metric_request_count')),
@@ -1245,7 +1314,7 @@ function UsageHeatmapChart({
           )}${tooltipRowHtml(
             chartTheme,
             escapeHtml(t('usage_analytics.metric_estimated_cost')),
-            escapeHtml(formatMetricValue('estimatedCost', cost ?? 0))
+            escapeHtml(formatCostMetricValue(cost ?? 0, pricingUnavailable))
           )}${tooltipRowHtml(
             chartTheme,
             escapeHtml(t('usage_analytics.metric_failure_count')),
@@ -1317,6 +1386,15 @@ function UsageHeatmapChart({
       <div className={styles.chartEmptyInline}>
         <IconRefreshCw size={24} />
         <span>{t('common.loading')}</span>
+      </div>
+    );
+  }
+
+  if (metric === 'estimatedCost' && pricingUnavailable) {
+    return (
+      <div className={styles.chartEmptyInline}>
+        <IconInbox size={24} />
+        <span>{t('usage_analytics.pricing_unavailable_short')}</span>
       </div>
     );
   }
@@ -1408,6 +1486,7 @@ function HeatmapContributorGroup({
   title: string;
 }) {
   const { t } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   return (
     <div className={styles.heatmapContributorGroup}>
       <h3>{title}</h3>
@@ -1426,7 +1505,7 @@ function HeatmapContributorGroup({
                 </span>
                 <em>
                   {t('usage_analytics.heatmap_contributor_meta', {
-                    cost: formatMetricValue('estimatedCost', row.estimatedCost),
+                    cost: formatCostMetricValue(row.estimatedCost, pricingUnavailable),
                     share: formatPercent(row.share),
                     tokens: compactNumber(row.totalTokens),
                   })}
@@ -1444,11 +1523,13 @@ function HeatmapContributorGroup({
 }
 
 function HeatmapDetailPanel({
+  dateCoverage,
   dateError,
   dateLoading,
   dateLoaded,
   dateOptions,
   detail,
+  detailPricingUnavailable,
   metric,
   onClear,
   onSelectDate,
@@ -1456,11 +1537,13 @@ function HeatmapDetailPanel({
   selectedDateKey,
   timeZone,
 }: {
+  dateCoverage?: MonitoringAnalyticsCoverage | null;
   dateError: string;
   dateLoading: boolean;
   dateLoaded: boolean;
   dateOptions: UsageHeatmapDateOption[];
   detail: UsageHeatmapCellDetail | null;
+  detailPricingUnavailable?: boolean;
   metric: UsageHeatmapMetricKey;
   onClear: () => void;
   onSelectDate: (key: string) => void;
@@ -1469,6 +1552,19 @@ function HeatmapDetailPanel({
   timeZone: string;
 }) {
   const { i18n, t } = useTranslation();
+  const contextPricingUnavailable = useContext(PricingUnavailableContext);
+  const pricingUnavailable = detailPricingUnavailable ?? contextPricingUnavailable;
+  const scopedDatePricingCoverage = useMemo<MonitoringAnalyticsCoverage | null>(() => {
+    if (!dateCoverage?.pricing_unavailable || contextPricingUnavailable) {
+      return null;
+    }
+    return {
+      ...dateCoverage,
+      raw_deleted_event_count: 0,
+      raw_complete: true,
+      comparison_pricing_unavailable: false,
+    };
+  }, [contextPricingUnavailable, dateCoverage]);
   const detailNumberFormatter = useMemo(
     () => new Intl.NumberFormat(i18n.language),
     [i18n.language]
@@ -1495,7 +1591,7 @@ function HeatmapDetailPanel({
           accentClass: styles.heatmapDetailMetricAmber,
           icon: <IconDollarSign size={18} />,
           label: t('usage_analytics.metric_estimated_cost'),
-          value: formatMetricValue('estimatedCost', detail.point.estimatedCost),
+          value: formatCostMetricValue(detail.point.estimatedCost, pricingUnavailable),
         },
         {
           accentClass: styles.heatmapDetailMetricRed,
@@ -1627,14 +1723,15 @@ function HeatmapDetailPanel({
           <div className={styles.heatmapComparisonPanel}>
             <div className={styles.heatmapComparisonHeader}>
               <span>{t(`usage_analytics.heatmap_metric_${metric}`)}</span>
-              <strong>{formatHeatmapMetricValue(metric, detail.metricValue)}</strong>
+              <strong>{formatHeatmapMetricDisplay(metric, detail.metricValue, pricingUnavailable)}</strong>
             </div>
             <div className={styles.heatmapComparisonList}>
               {comparisons.map((item) => {
+                const isCostMetricUnavailable = metric === 'estimatedCost' && pricingUnavailable;
                 const direction = item.delta > 0 ? 'above' : item.delta < 0 ? 'below' : 'even';
                 const difference = detail.metricValue - item.average;
                 const directionClass =
-                  direction === 'even'
+                  isCostMetricUnavailable || direction === 'even'
                     ? styles.heatmapComparisonEven
                     : metric === 'failureRate'
                       ? direction === 'above'
@@ -1656,13 +1753,15 @@ function HeatmapDetailPanel({
                     <div className={styles.heatmapComparisonValues}>
                       <strong>
                         {t('usage_analytics.heatmap_compare_average_value', {
-                          value: formatHeatmapMetricValue(metric, item.average),
+                          value: formatHeatmapMetricDisplay(metric, item.average, pricingUnavailable),
                         })}
                       </strong>
-                      <b>{formatHeatmapMetricDifference(metric, difference)}</b>
+                      <b>{formatHeatmapMetricDifference(metric, difference, pricingUnavailable)}</b>
                     </div>
                     <em>
-                      {t(`usage_analytics.heatmap_compare_${direction}`)} {formatDelta(item.delta)}
+                      {isCostMetricUnavailable
+                        ? UNAVAILABLE_COST_DISPLAY
+                        : `${t(`usage_analytics.heatmap_compare_${direction}`)} ${formatDelta(item.delta)}`}
                     </em>
                   </div>
                 );
@@ -1689,39 +1788,46 @@ function HeatmapDetailPanel({
   }
 
   return (
-    <div className={`${styles.panel} ${styles.heatmapDetailPanel}`}>
-      <div className={styles.heatmapDetailHero}>
-        <div>
-          <span>{t('usage_analytics.heatmap_detail_title')}</span>
-          <h2>{selectedWindowLabel}</h2>
-          <p>
-            {t('usage_analytics.heatmap_detail_summary_meta', {
-              count: dateCount,
-              timeZone,
-            })}
-          </p>
+    <PricingUnavailableContext.Provider value={pricingUnavailable}>
+      <div className={`${styles.panel} ${styles.heatmapDetailPanel}`}>
+        <div className={styles.heatmapDetailHero}>
+          <div>
+            <span>{t('usage_analytics.heatmap_detail_title')}</span>
+            <h2>{selectedWindowLabel}</h2>
+            <p>
+              {t('usage_analytics.heatmap_detail_summary_meta', {
+                count: dateCount,
+                timeZone,
+              })}
+            </p>
+          </div>
+          <div className={styles.heatmapDetailHeroActions}>
+            {detail ? (
+              <div className={styles.heatmapRankBadge}>
+                <span>{t('usage_analytics.heatmap_rank')}</span>
+                <strong>
+                  {metric === 'estimatedCost' && pricingUnavailable
+                    ? UNAVAILABLE_COST_DISPLAY
+                    : `${detail.rank}/${detail.totalCells}`}
+                </strong>
+              </div>
+            ) : null}
+            <button type="button" onClick={onClear}>
+              {t('usage_analytics.heatmap_clear_selection')}
+            </button>
+          </div>
         </div>
-        <div className={styles.heatmapDetailHeroActions}>
-          {detail ? (
-            <div className={styles.heatmapRankBadge}>
-              <span>{t('usage_analytics.heatmap_rank')}</span>
-              <strong>
-                {detail.rank}/{detail.totalCells}
-              </strong>
-            </div>
-          ) : null}
-          <button type="button" onClick={onClear}>
-            {t('usage_analytics.heatmap_clear_selection')}
-          </button>
-        </div>
+        <HeatmapDateTabs
+          dateOptions={dateOptions}
+          selectedKey={selectedDateKey}
+          onSelect={onSelectDate}
+        />
+        {scopedDatePricingCoverage ? (
+          <UsageCoverageWarning coverage={scopedDatePricingCoverage} t={t} />
+        ) : null}
+        {content}
       </div>
-      <HeatmapDateTabs
-        dateOptions={dateOptions}
-        selectedKey={selectedDateKey}
-        onSelect={onSelectDate}
-      />
-      {content}
-    </div>
+    </PricingUnavailableContext.Provider>
   );
 }
 
@@ -1741,19 +1847,25 @@ function HeatmapHighlightGroup({
   tone: 'request' | 'cost' | 'failure';
 }) {
   const { t } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const weekdays = weekdayLabelKeys.map((key) => t(key));
   const toneClass = {
     cost: styles.heatmapHighlightCardCost,
     failure: styles.heatmapHighlightCardFailure,
     request: styles.heatmapHighlightCardRequest,
   }[tone];
+  const effectiveRows = pricingUnavailable && tone === 'cost' ? [] : rows;
+  const effectiveEmptyLabel =
+    pricingUnavailable && tone === 'cost'
+      ? t('usage_analytics.pricing_unavailable_short')
+      : emptyLabel;
   return (
     <div className={styles.heatmapHighlightGroup}>
       <h3>{title}</h3>
-      {rows.length === 0 ? (
-        <span className={styles.shortcutEmpty}>{emptyLabel}</span>
+      {effectiveRows.length === 0 ? (
+        <span className={styles.shortcutEmpty}>{effectiveEmptyLabel}</span>
       ) : (
-        rows.map((row, index) => {
+        effectiveRows.map((row, index) => {
           const selected =
             selectedCell?.weekday === row.point.weekday && selectedCell.hour === row.point.hour;
           return (
@@ -1775,7 +1887,7 @@ function HeatmapHighlightGroup({
                   })}
                 </em>
               </span>
-              <b>{formatHeatmapMetricValue(row.metric, row.value)}</b>
+              <b>{formatHeatmapMetricDisplay(row.metric, row.value, pricingUnavailable)}</b>
             </button>
           );
         })
@@ -1796,6 +1908,7 @@ function HeatmapHighlightsPanel({
   timeZone: string;
 }) {
   const { t } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   return (
     <div className={styles.panel}>
       <div className={styles.panelHeader}>
@@ -1815,8 +1928,12 @@ function HeatmapHighlightsPanel({
         />
         <HeatmapHighlightGroup
           title={t('usage_analytics.heatmap_peak_cost')}
-          rows={highlights.costPeaks}
-          emptyLabel={t('usage_analytics.empty_title')}
+          rows={pricingUnavailable ? [] : highlights.costPeaks}
+          emptyLabel={
+            pricingUnavailable
+              ? t('usage_analytics.pricing_unavailable_short')
+              : t('usage_analytics.empty_title')
+          }
           onSelect={onSelect}
           selectedCell={selectedCell}
           tone="cost"
@@ -1975,6 +2092,7 @@ function EntityTrendChart({
 }) {
   const { t } = useTranslation();
   const chartTheme = useUsageChartTheme();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const hasHighlight = Boolean(highlightId && series.some((item) => item.id === highlightId));
   const option = useMemo<EntityTrendChartOption>(
     () => ({
@@ -2006,7 +2124,9 @@ function EntityTrendChart({
               return tooltipRowHtml(
                 chartTheme,
                 `${entry.marker ?? ''}${escapeHtml(entry.seriesName)}`,
-                escapeHtml(formatTrendMetricValue(metric, Number(entry.data ?? 0)))
+                escapeHtml(
+                  formatTrendMetricValue(metric, Number(entry.data ?? 0), pricingUnavailable)
+                )
               );
             })
             .join('');
@@ -2031,7 +2151,7 @@ function EntityTrendChart({
       yAxis: {
         axisLabel: {
           color: chartTheme.surface.axisLabel,
-          formatter: (value: number) => formatTrendMetricValue(metric, value),
+          formatter: (value: number) => formatTrendMetricValue(metric, value, pricingUnavailable),
         },
         splitLine: { lineStyle: { color: chartTheme.surface.splitLine, type: 'dashed' } },
         type: 'value',
@@ -2052,7 +2172,7 @@ function EntityTrendChart({
         };
       }),
     }),
-    [chartTheme, hasHighlight, highlightId, metric, series]
+    [chartTheme, hasHighlight, highlightId, metric, pricingUnavailable, series]
   );
 
   if (loading && !loaded && series.length === 0) {
@@ -2070,6 +2190,15 @@ function EntityTrendChart({
         <IconX size={24} />
         <span>{t('usage_analytics.error_title')}</span>
         <span>{error}</span>
+      </div>
+    );
+  }
+
+  if (metric === 'estimatedCost' && pricingUnavailable) {
+    return (
+      <div className={styles.chartEmptyInline}>
+        <IconInbox size={24} />
+        <span>{t('usage_analytics.pricing_unavailable_short')}</span>
       </div>
     );
   }
@@ -2111,6 +2240,7 @@ function KeyAnomalyTable({
   type?: 'apiKey' | 'credential';
 }) {
   const { t } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   return (
     <div className={styles.tableWrap}>
       <table className={styles.compactTable}>
@@ -2153,7 +2283,7 @@ function KeyAnomalyTable({
                   <td>
                     {row.triggeredAtMs ? formatLocalDateTime(row.triggeredAtMs, locale) : '-'}
                   </td>
-                  <td>{formatMetricValue('estimatedCost', row.row.estimatedCost)}</td>
+                  <td>{formatCostMetricValue(row.row.estimatedCost, pricingUnavailable)}</td>
                   <td>{formatPercent(row.row.failureCount / Math.max(row.row.requestCount, 1))}</td>
                   {onOpen ? (
                     <td>
@@ -2182,6 +2312,7 @@ function KeyAnomalyTable({
 
 function ApiKeyContextTable({ locale, rows }: { locale: string; rows: UsageApiKeyContextRow[] }) {
   const { t } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   return (
     <div className={styles.contextSection}>
       <div className={styles.panelSubHeader}>
@@ -2219,7 +2350,7 @@ function ApiKeyContextTable({ locale, rows }: { locale: string; rows: UsageApiKe
                     {row.sourceHash || '-'}
                   </td>
                   <td>{compactNumber(row.requestCount)}</td>
-                  <td>{formatMetricValue('estimatedCost', row.estimatedCost)}</td>
+                  <td>{formatCostMetricValue(row.estimatedCost, pricingUnavailable)}</td>
                   <td
                     className={
                       row.requestCount > 0 &&
@@ -2249,17 +2380,19 @@ function ProviderOverviewPanel({
   onOpen: (row: UsageProviderRow) => void;
 }) {
   const { t } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const visibleRows = useMemo(
     () =>
       [...rows]
         .sort(
           (left, right) =>
-            right.estimatedCost - left.estimatedCost ||
+            (pricingUnavailable ? 0 : right.estimatedCost - left.estimatedCost) ||
             right.requestCount - left.requestCount ||
-            left.label.localeCompare(right.label)
+            left.label.localeCompare(right.label) ||
+            left.id.localeCompare(right.id)
         )
         .slice(0, 8),
-    [rows]
+    [pricingUnavailable, rows]
   );
 
   return (
@@ -2288,6 +2421,7 @@ function ProviderOverviewPanel({
           <tbody>
             {visibleRows.map((row) => {
               const topModel = row.models[0];
+              const canOpenDetails = Boolean(row.filterProvider?.trim());
               return (
                 <tr key={row.id}>
                   <td>
@@ -2295,8 +2429,8 @@ function ProviderOverviewPanel({
                   </td>
                   <td>{formatMetricValue('requestCount', row.requestCount)}</td>
                   <td>{formatPercent(row.requestShare)}</td>
-                  <td>{formatMetricValue('estimatedCost', row.estimatedCost)}</td>
-                  <td>{formatPercent(row.costShare)}</td>
+                  <td>{formatCostMetricValue(row.estimatedCost, pricingUnavailable)}</td>
+                  <td>{pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatPercent(row.costShare)}</td>
                   <td>{formatMetricValue('totalTokens', row.totalTokens)}</td>
                   <td
                     className={
@@ -2310,14 +2444,21 @@ function ProviderOverviewPanel({
                   <td>{formatPercent(row.cacheRate)}</td>
                   <td title={topModel?.label ?? '-'}>
                     {topModel
-                      ? `${topModel.label} · ${formatMetricValue(
-                          'estimatedCost',
-                          topModel.estimatedCost
-                        )}`
+                      ? pricingUnavailable
+                        ? topModel.label
+                        : `${topModel.label} · ${formatMetricValue(
+                            'estimatedCost',
+                            topModel.estimatedCost
+                          )}`
                       : '-'}
                   </td>
                   <td>
-                    <button type="button" className={styles.linkButton} onClick={() => onOpen(row)}>
+                    <button
+                      type="button"
+                      className={styles.linkButton}
+                      disabled={!canOpenDetails}
+                      onClick={() => onOpen(row)}
+                    >
                       {t('usage_analytics.view_request_details')}
                     </button>
                   </td>
@@ -2345,6 +2486,7 @@ function UsageAnalyticsPageInner() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const usage = useUsageAnalytics();
+  const pricingUnavailable = Boolean(usage.pricingUnavailable || usage.coverage?.pricing_unavailable);
   const showNotification = useNotificationStore((state) => state.showNotification);
   const chartTheme = useUsageChartTheme();
   const themedUsageMetrics = useMemo(() => getThemedUsageMetrics(chartTheme), [chartTheme]);
@@ -2623,6 +2765,7 @@ function UsageAnalyticsPageInner() {
       buildUsageOverviewSummaryCards({
         anomalyCount: usage.anomalyPoints.length,
         locale: i18n.language,
+        pricingUnavailable,
         reasoningTokens: overviewReasoningTokens,
         summary: usage.summary,
         summaryDelta: usage.summaryDelta,
@@ -2631,6 +2774,7 @@ function UsageAnalyticsPageInner() {
     [
       i18n.language,
       overviewReasoningTokens,
+      pricingUnavailable,
       t,
       usage.anomalyPoints.length,
       usage.summary,
@@ -2641,21 +2785,23 @@ function UsageAnalyticsPageInner() {
     () =>
       buildUsageTrendSummaryCards({
         locale: i18n.language,
+        pricingUnavailable,
         summaryDelta: usage.summaryDelta,
         timeline: usage.timeline,
         t,
       }),
-    [i18n.language, t, usage.summaryDelta, usage.timeline]
+    [i18n.language, pricingUnavailable, t, usage.summaryDelta, usage.timeline]
   );
   const modelSummaryCards = useMemo(
     () =>
       buildUsageModelSummaryCards({
         locale: i18n.language,
         modelRows: usage.modelRows,
+        pricingUnavailable,
         summary: usage.summary,
         t,
       }),
-    [i18n.language, t, usage.modelRows, usage.summary]
+    [i18n.language, pricingUnavailable, t, usage.modelRows, usage.summary]
   );
   const apiKeySummaryCards = useMemo(
     () =>
@@ -2663,10 +2809,18 @@ function UsageAnalyticsPageInner() {
         apiKeyRows: usage.apiKeyRows,
         keyAnomalyCount: usage.keyAnomalies.length,
         locale: i18n.language,
+        pricingUnavailable,
         summary: usage.summary,
         t,
       }),
-    [i18n.language, t, usage.apiKeyRows, usage.keyAnomalies.length, usage.summary]
+    [
+      i18n.language,
+      pricingUnavailable,
+      t,
+      usage.apiKeyRows,
+      usage.keyAnomalies.length,
+      usage.summary,
+    ]
   );
   const credentialSummaryCards = useMemo(
     () =>
@@ -2682,12 +2836,14 @@ function UsageAnalyticsPageInner() {
         anomalyCount: abnormalCredentialCount,
         anomalyLabel: t('usage_analytics.anomaly_credentials'),
         locale: i18n.language,
+        pricingUnavailable,
         summary: usage.summary,
         t,
       }),
     [
       abnormalCredentialCount,
       i18n.language,
+      pricingUnavailable,
       t,
       usage.allCredentialRows.length,
       usage.credentialRows.length,
@@ -2698,16 +2854,45 @@ function UsageAnalyticsPageInner() {
     () =>
       buildUsageHeatmapSummaryCards({
         locale: i18n.language,
+        pricingUnavailable,
         summary: usage.summary,
         t,
       }),
-    [i18n.language, t, usage.summary]
+    [i18n.language, pricingUnavailable, t, usage.summary]
   );
   const toggleMetric = (key: UsageMetricKey) => {
+    if (pricingUnavailable && key === 'estimatedCost') return;
     setSelectedMetrics((current) =>
       current.includes(key) ? current.filter((item) => item !== key) : [...current, key]
     );
   };
+
+  const renderTrendMetricTabs = () => (
+    <div
+      className={`${styles.segmentedControl} ${styles.trendMetricTabs}`}
+      aria-label={t('usage_analytics.filter_metric')}
+    >
+      {trendMetricOptions.map((option) => {
+        const isPricingDisabled = pricingUnavailable && option.value === 'estimatedCost';
+        const isActive = !isPricingDisabled && usage.trendMetric === option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            aria-pressed={isActive}
+            disabled={isPricingDisabled}
+            title={isPricingDisabled ? t('usage_analytics.pricing_unavailable_short') : undefined}
+            className={`${styles.segmentButton} ${isActive ? styles.segmentButtonActive : ''}`}
+            onClick={() => {
+              if (!isPricingDisabled) usage.setTrendMetric(option.value);
+            }}
+          >
+            {t(option.labelKey)}
+          </button>
+        );
+      })}
+    </div>
+  );
 
   const applyCustomRange = () => {
     const startMs = parseDateTimeLocalValue(
@@ -2721,19 +2906,24 @@ function UsageAnalyticsPageInner() {
     });
   };
   const openProviderDetails = (row: UsageProviderRow) => {
+    const filterProvider = row.filterProvider?.trim().toLowerCase();
+    if (!filterProvider) {
+      return;
+    }
     if (!usage.bounds) {
-      navigate(`/monitoring?provider=${encodeURIComponent(row.id.toLowerCase())}`);
+      navigate(`/monitoring?provider=${encodeURIComponent(filterProvider)}`);
       return;
     }
     navigate(
       buildMonitoringDetailUrl(
         { bucketMs: usage.bounds.fromMs, bucketEndMs: usage.bounds.toMs },
-        { ...usage.filters, provider: row.id }
+        { ...usage.filters, provider: filterProvider }
       )
     );
   };
 
   return (
+    <PricingUnavailableContext.Provider value={pricingUnavailable}>
     <div className={styles.page}>
       <section className={styles.controlsPanel}>
         <div className={styles.controlsTabsRow}>
@@ -3017,18 +3207,26 @@ function UsageAnalyticsPageInner() {
               </div>
             </div>
             <div className={styles.metricChips}>
-              {themedUsageMetrics.map((metric) => (
-                <button
-                  key={metric.key}
-                  type="button"
-                  className={selectedMetrics.includes(metric.key) ? styles.metricChipActive : ''}
-                  style={{ '--metric-color': metric.color } as CSSProperties}
-                  onClick={() => toggleMetric(metric.key)}
-                >
-                  <span />
-                  {t(metric.labelKey)}
-                </button>
-              ))}
+              {themedUsageMetrics.map((metric) => {
+                const isPricingDisabled = pricingUnavailable && metric.key === 'estimatedCost';
+                const isActive = !isPricingDisabled && selectedMetrics.includes(metric.key);
+                return (
+                  <button
+                    key={metric.key}
+                    type="button"
+                    className={isActive ? styles.metricChipActive : ''}
+                    style={{ '--metric-color': metric.color } as CSSProperties}
+                    disabled={isPricingDisabled}
+                    title={
+                      isPricingDisabled ? t('usage_analytics.pricing_unavailable_short') : undefined
+                    }
+                    onClick={() => toggleMetric(metric.key)}
+                  >
+                    <span />
+                    {t(metric.labelKey)}
+                  </button>
+                );
+              })}
             </div>
             <div className={styles.chartCanvas}>
               <UsageLineChart
@@ -3063,8 +3261,19 @@ function UsageAnalyticsPageInner() {
                   (key) => (
                     <div key={key}>
                       <span>{getMetricLabel(key, t)}</span>
-                      <strong>{formatMetricValue(key, usage.anomalyAnalysis!.point[key])}</strong>
-                      <em>{formatDelta(usage.anomalyAnalysis!.changes[key])}</em>
+                      <strong>
+                        {key === 'estimatedCost'
+                          ? formatCostMetricValue(
+                              usage.anomalyAnalysis!.point[key],
+                              pricingUnavailable
+                            )
+                          : formatMetricValue(key, usage.anomalyAnalysis!.point[key])}
+                      </strong>
+                      <em>
+                        {key === 'estimatedCost' && pricingUnavailable
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : formatDelta(usage.anomalyAnalysis!.changes[key])}
+                      </em>
                     </div>
                   )
                 )}
@@ -3110,24 +3319,7 @@ function UsageAnalyticsPageInner() {
           <section className={styles.panel}>
             <div className={`${styles.panelHeader} ${styles.trendEntityHeader}`}>
               <h2>{t('usage_analytics.trend_entity_compare_title')}</h2>
-              <div
-                className={`${styles.segmentedControl} ${styles.trendMetricTabs}`}
-                aria-label={t('usage_analytics.filter_metric')}
-              >
-                {trendMetricOptions.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    className={`${styles.segmentButton} ${
-                      usage.trendMetric === option.value ? styles.segmentButtonActive : ''
-                    }`}
-                    onClick={() => usage.setTrendMetric(option.value)}
-                    aria-pressed={usage.trendMetric === option.value}
-                  >
-                    {t(option.labelKey)}
-                  </button>
-                ))}
-              </div>
+              {renderTrendMetricTabs()}
             </div>
             <div className={styles.trendEntityGrid}>
               <div className={styles.trendEntityChart}>
@@ -3180,24 +3372,7 @@ function UsageAnalyticsPageInner() {
                   <h2>{t('usage_analytics.model_compare_title')}</h2>
                   <p>{t('usage_analytics.entity_trend_hint')}</p>
                 </div>
-                <div
-                  className={`${styles.segmentedControl} ${styles.trendMetricTabs}`}
-                  aria-label={t('usage_analytics.filter_metric')}
-                >
-                  {trendMetricOptions.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      className={`${styles.segmentButton} ${
-                        usage.trendMetric === option.value ? styles.segmentButtonActive : ''
-                      }`}
-                      onClick={() => usage.setTrendMetric(option.value)}
-                      aria-pressed={usage.trendMetric === option.value}
-                    >
-                      {t(option.labelKey)}
-                    </button>
-                  ))}
-                </div>
+                {renderTrendMetricTabs()}
               </div>
               <EntityTrendChart
                 series={usage.modelTrendSeries}
@@ -3275,24 +3450,7 @@ function UsageAnalyticsPageInner() {
             <div className={styles.panel}>
               <div className={`${styles.panelHeader} ${styles.trendEntityHeader}`}>
                 <h2>{t('usage_analytics.api_key_compare_title')}</h2>
-                <div
-                  className={`${styles.segmentedControl} ${styles.trendMetricTabs}`}
-                  aria-label={t('usage_analytics.filter_metric')}
-                >
-                  {trendMetricOptions.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      className={`${styles.segmentButton} ${
-                        usage.trendMetric === option.value ? styles.segmentButtonActive : ''
-                      }`}
-                      onClick={() => usage.setTrendMetric(option.value)}
-                      aria-pressed={usage.trendMetric === option.value}
-                    >
-                      {t(option.labelKey)}
-                    </button>
-                  ))}
-                </div>
+                {renderTrendMetricTabs()}
               </div>
               <EntityTrendChart
                 series={usage.selectedApiKeyTrendSeries}
@@ -3375,24 +3533,7 @@ function UsageAnalyticsPageInner() {
             <div className={styles.panel}>
               <div className={`${styles.panelHeader} ${styles.trendEntityHeader}`}>
                 <h2>{t('usage_analytics.selected_credential_trend_title')}</h2>
-                <div
-                  className={`${styles.segmentedControl} ${styles.trendMetricTabs}`}
-                  aria-label={t('usage_analytics.filter_metric')}
-                >
-                  {trendMetricOptions.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      className={`${styles.segmentButton} ${
-                        usage.trendMetric === option.value ? styles.segmentButtonActive : ''
-                      }`}
-                      onClick={() => usage.setTrendMetric(option.value)}
-                      aria-pressed={usage.trendMetric === option.value}
-                    >
-                      {t(option.labelKey)}
-                    </button>
-                  ))}
-                </div>
+                {renderTrendMetricTabs()}
               </div>
               <EntityTrendChart
                 series={usage.credentialTrendSeries}
@@ -3484,19 +3625,32 @@ function UsageAnalyticsPageInner() {
                   className={`${styles.segmentedControl} ${styles.heatmapSegmented}`}
                   aria-label={t('usage_analytics.filter_metric')}
                 >
-                  {heatmapMetricOptions.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      aria-pressed={usage.heatmapMetric === option.value}
-                      className={`${styles.segmentButton} ${
-                        usage.heatmapMetric === option.value ? styles.segmentButtonActive : ''
-                      }`}
-                      onClick={() => usage.setHeatmapMetric(option.value)}
-                    >
-                      {t(option.labelKey)}
-                    </button>
-                  ))}
+                  {heatmapMetricOptions.map((option) => {
+                    const isPricingDisabled =
+                      pricingUnavailable && option.value === 'estimatedCost';
+                    const isActive = !isPricingDisabled && usage.heatmapMetric === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        aria-pressed={isActive}
+                        disabled={isPricingDisabled}
+                        title={
+                          isPricingDisabled
+                            ? t('usage_analytics.pricing_unavailable_short')
+                            : undefined
+                        }
+                        className={`${styles.segmentButton} ${
+                          isActive ? styles.segmentButtonActive : ''
+                        }`}
+                        onClick={() => {
+                          if (!isPricingDisabled) usage.setHeatmapMetric(option.value);
+                        }}
+                      >
+                        {t(option.labelKey)}
+                      </button>
+                    );
+                  })}
                 </div>
                 <div
                   className={`${styles.segmentedControl} ${styles.heatmapSegmented}`}
@@ -3529,11 +3683,13 @@ function UsageAnalyticsPageInner() {
           <section className={styles.heatmapWorkspace}>
             {usage.selectedHeatmapCell ? (
               <HeatmapDetailPanel
+                dateCoverage={usage.heatmapDateCoverage}
                 dateError={usage.heatmapDateError}
                 dateLoading={usage.heatmapDateLoading}
                 dateLoaded={usage.heatmapDateLoaded}
                 dateOptions={usage.heatmapDateOptions}
                 detail={usage.heatmapDetail}
+                detailPricingUnavailable={usage.heatmapDetailPricingUnavailable}
                 metric={usage.heatmapMetric}
                 selectedCell={usage.selectedHeatmapCell}
                 selectedDateKey={usage.selectedHeatmapDateKey}
@@ -3553,6 +3709,7 @@ function UsageAnalyticsPageInner() {
         </>
       ) : null}
     </div>
+    </PricingUnavailableContext.Provider>
   );
 }
 
@@ -3589,6 +3746,7 @@ function AnomalyPointsPanel({
   onViewAll?: () => void;
 }) {
   const { t } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   return (
     <div className={styles.tablePanel}>
       <div className={styles.panelHeader}>
@@ -3634,7 +3792,7 @@ function AnomalyPointsPanel({
                   </td>
                   <td>{compactNumber(row.requestCount)}</td>
                   <td>{compactNumber(row.totalTokens)}</td>
-                  <td>{formatMetricValue('estimatedCost', row.estimatedCost)}</td>
+                  <td>{formatCostMetricValue(row.estimatedCost, pricingUnavailable)}</td>
                   <td>
                     <span className={styles.anomalyTypeList}>
                       {row.metricKeys.slice(0, 3).map((key) => (
@@ -3730,6 +3888,7 @@ function RankTable({
   onCopyApiKey?: (row: UsageRankRow) => void;
 }) {
   const { t } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const entityHeader =
     type === 'model'
       ? t('usage_analytics.col_model')
@@ -3810,9 +3969,11 @@ function RankTable({
                 {type !== 'credential' ? (
                   <td>{formatPercent(computeRowCacheHitRate(row))}</td>
                 ) : null}
-                <td>{formatMetricValue('estimatedCost', row.estimatedCost)}</td>
+                <td>{formatCostMetricValue(row.estimatedCost, pricingUnavailable)}</td>
                 {type !== 'credential' ? (
-                  <td>{formatMetricValue('estimatedCost', computeRowAverageCostPerCall(row))}</td>
+                  <td>
+                    {formatCostMetricValue(computeRowAverageCostPerCall(row), pricingUnavailable)}
+                  </td>
                 ) : null}
                 {type !== 'credential' ? (
                   <td className={row.failureCount > 0 ? styles.tonebad : ''}>
@@ -3828,7 +3989,7 @@ function RankTable({
                 >
                   {formatPercent(row.successRate)}
                 </td>
-                <td>{formatPercent(row.share)}</td>
+                <td>{pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatPercent(row.share)}</td>
               </tr>
             );
           })}
@@ -3852,6 +4013,7 @@ function DetailPanel({
   keyDistribution?: UsageModelKeyDistributionRow[];
 }) {
   const { t, i18n } = useTranslation();
+  const pricingUnavailable = useContext(PricingUnavailableContext);
   const title =
     type === 'model'
       ? t('usage_analytics.model_detail_title', { model: row.label })
@@ -3875,7 +4037,9 @@ function DetailPanel({
           </div>
           <div>
             <span>{t('usage_analytics.average_cost')}</span>
-            <strong>{formatMetricValue('estimatedCost', computeRowAverageCostPerCall(row))}</strong>
+            <strong>
+              {formatCostMetricValue(computeRowAverageCostPerCall(row), pricingUnavailable)}
+            </strong>
           </div>
           <div>
             <span>{t('usage_analytics.cache_read_rate')}</span>
@@ -3919,7 +4083,12 @@ function DetailPanel({
             ))}
           </div>
           <UsageSummarySection
-            cards={buildCredentialDetailCards({ locale: i18n.language, row, t })}
+            cards={buildCredentialDetailCards({
+              locale: i18n.language,
+              pricingUnavailable,
+              row,
+              t,
+            })}
           />
         </>
       )}

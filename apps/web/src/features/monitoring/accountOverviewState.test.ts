@@ -267,6 +267,52 @@ describe('accountOverviewState', () => {
         { key: 'successRate', direction: 'desc' }
       ).map((row) => row.id)
     ).toEqual(['strong', 'weak']);
+
+    expect(
+      sortAccountRows(
+        [
+          createAccountRow({
+            id: 'older-expensive',
+            account: 'older@example.com',
+            lastSeenAt: 10,
+            totalCalls: 5,
+            totalCost: 99,
+          }),
+          createAccountRow({
+            id: 'newer-zero',
+            account: 'newer@example.com',
+            lastSeenAt: 20,
+            totalCalls: 5,
+            totalCost: 0,
+          }),
+        ],
+        { key: 'totalCost', direction: 'desc' },
+        { pricingUnavailable: true }
+      ).map((row) => row.id)
+    ).toEqual(['newer-zero', 'older-expensive']);
+
+    expect(
+      sortAccountRows(
+        [
+          createAccountRow({
+            id: 'alpha',
+            account: 'alpha@example.com',
+            lastSeenAt: 10,
+            totalCalls: 5,
+            totalCost: 1,
+          }),
+          createAccountRow({
+            id: 'beta',
+            account: 'beta@example.com',
+            lastSeenAt: 10,
+            totalCalls: 5,
+            totalCost: 99,
+          }),
+        ],
+        DEFAULT_ACCOUNT_SORT,
+        { pricingUnavailable: true }
+      ).map((row) => row.id)
+    ).toEqual(['alpha', 'beta']);
   });
 
   it('exposes the requested metric keys for card mode', () => {

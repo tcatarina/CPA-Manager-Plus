@@ -33,10 +33,12 @@ type DeletedEdges struct {
 }
 
 type Snapshot struct {
-	Aggregate  store.Aggregate
-	ModelStats []store.ModelStat
-	Prices     map[string]store.ModelPrice
-	ReadError  error
+	Aggregate          store.Aggregate
+	ModelStats         []store.ModelStat
+	Prices             map[string]store.ModelPrice
+	ReadError          error
+	CoreAvailable      bool
+	CoverageDiagnostic store.UsagePricingCoverageDiagnostic
 
 	rows                   []store.UsageHourlyAggregateRow
 	pricingRows            []store.UsagePricingHourlyRow
@@ -168,7 +170,25 @@ func (r *Reader) loadRows(ctx context.Context, filter store.AnalyticsFilter, das
 	if err != nil {
 		if errors.Is(err, store.ErrUsagePricingCoverageIncomplete) ||
 			errors.Is(err, store.ErrUsagePricingRecoveryFailed) {
-			return Snapshot{ReadError: err}, false
+			if errors.Is(err, store.ErrUsagePricingCoverageIncomplete) && dbSnapshot.AggregateAvailable {
+				agg, coreModels := coreFromRows(dbSnapshot.AggregateRows)
+				return Snapshot{
+					Aggregate:              agg,
+					ModelStats:             coreModels,
+					ReadError:              err,
+					CoreAvailable:          true,
+					CoverageDiagnostic:     dbSnapshot.CoverageDiagnostic,
+					rows:                   dbSnapshot.AggregateRows,
+					fromMS:                 filter.FromMS,
+					toMS:                   filter.ToMS,
+					dashboardTimelineReady: false,
+					analyticsTimelineReady: analyticsTimelineReady,
+				}, false
+			}
+			return Snapshot{
+				ReadError:          err,
+				CoverageDiagnostic: dbSnapshot.CoverageDiagnostic,
+			}, false
 		}
 		r.logFallback(fmt.Sprintf("hourly pricing snapshot query failed: %v", err))
 		return Snapshot{}, false
@@ -198,7 +218,7 @@ func (r *Reader) loadRows(ctx context.Context, filter store.AnalyticsFilter, das
 }
 
 func (r *Reader) DashboardTimeline(ctx context.Context, snapshot Snapshot, fromMS, toMS int64) ([]store.TimelinePoint, bool) {
-	if !snapshot.dashboardTimelineReady {
+	if snapshot.ReadError != nil || !snapshot.dashboardTimelineReady {
 		return nil, false
 	}
 	if fromMS%hourMS != 0 {
@@ -229,6 +249,12 @@ func (r *Reader) AnalyticsTimeline(
 		granularity = "hour"
 	}
 	if !r.CanRepresentAnalyticsTimeline(snapshot.fromMS, snapshot.toMS, granularity, location) {
+		return nil, false
+	}
+	if snapshot.ReadError != nil {
+		if snapshot.CoreAvailable && errors.Is(snapshot.ReadError, store.ErrUsagePricingCoverageIncomplete) {
+			return analyticsTimelineFromCoreRows(snapshot.rows, granularity, location), true
+		}
 		return nil, false
 	}
 
@@ -434,6 +460,35 @@ func analyticsTimelineFromPricingRows(rows []store.UsagePricingHourlyRow, granul
 		point := store.TimelinePoint{
 			LongContextTokens:   row.LongContextTokens,
 			PricingBand:         row.PricingBand,
+			BucketMS:            usage.AnalyticsBucketMS(row.BucketMS, granularity, location),
+			Model:               row.Model,
+			BillingModel:        row.BillingModel,
+			ServiceTier:         row.ServiceTier,
+			Calls:               row.Calls,
+			Tokens:              row.TotalTokens,
+			InputTokens:         row.InputTokens,
+			OutputTokens:        row.OutputTokens,
+			ReasoningTokens:     row.ReasoningTokens,
+			CachedTokens:        row.CachedTokens,
+			CacheReadTokens:     row.CacheReadTokens,
+			CacheCreationTokens: row.CacheCreationTokens,
+			LatencySamples:      row.LatencySamples,
+		}
+		if row.Failed {
+			point.Failure = row.Calls
+		} else {
+			point.Success = row.Calls
+		}
+		addAnalyticsTimelinePoint(grouped, point, row.LatencySumMS)
+	}
+	return sortedAnalyticsTimeline(grouped)
+}
+
+func analyticsTimelineFromCoreRows(rows []store.UsageHourlyAggregateRow, granularity string, location *time.Location) []store.TimelinePoint {
+	grouped := make(map[analyticsTimelineKey]*analyticsTimelineAccumulator)
+	for _, row := range rows {
+		point := store.TimelinePoint{
+			LongContextTokens:   row.LongContextTokens,
 			BucketMS:            usage.AnalyticsBucketMS(row.BucketMS, granularity, location),
 			Model:               row.Model,
 			BillingModel:        row.BillingModel,

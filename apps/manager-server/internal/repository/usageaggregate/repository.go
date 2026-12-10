@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	AggregateName     = "hourly_core"
-	SchemaVersion     = 3
-	StructureRevision = "schema-3:model-1"
+	AggregateName     = usageidentity.HourlyCoreAggregateName
+	SchemaVersion     = usageidentity.HourlyCoreSchemaVersion
+	StructureRevision = usageidentity.HourlyCoreStructureRevision
 	hourMS            = int64(time.Hour / time.Millisecond)
 )
 
@@ -27,21 +27,24 @@ var analyticsModelExpression = usageidentity.SQLRequestAnalyticsModelExpression(
 var ErrUnsupportedSchema = errors.New("unsupported usage hourly aggregate schema")
 
 func IsCurrentStructureRevision(revision string) bool {
-	if revision == StructureRevision {
-		return true
-	}
-	suffix, ok := strings.CutPrefix(revision, StructureRevision+":rebuild-")
-	if !ok || len(suffix) != 32 {
-		return false
-	}
-	for _, value := range suffix {
-		if (value < '0' || value > '9') &&
-			(value < 'a' || value > 'f') &&
-			(value < 'A' || value > 'F') {
-			return false
-		}
-	}
-	return true
+	return usageidentity.IsCurrentHourlyCoreStructureRevision(revision)
+}
+
+type CacheAccountingMigrationContext = usageidentity.CacheAccountingMigrationContext
+
+func CacheAccountingV2RevisionMarker(startedAtMS, targetEventID int64) string {
+	return usageidentity.CacheAccountingV2RevisionMarker(startedAtMS, targetEventID)
+}
+
+func IsLegacyCacheAccountingV2StructureRevision(revision string, startedAtMS, targetEventID int64) bool {
+	return usageidentity.IsLegacyCacheAccountingV2StructureRevision(revision, startedAtMS, targetEventID)
+}
+
+func IsCurrentStructureRevisionWithMigration(
+	revision string,
+	migration CacheAccountingMigrationContext,
+) bool {
+	return usageidentity.IsCurrentHourlyCoreStructureRevisionWithMigration(revision, migration)
 }
 
 type Repository interface {
@@ -50,6 +53,7 @@ type Repository interface {
 	State(ctx context.Context) (State, error)
 	LoadRows(ctx context.Context, filter Filter) ([]Row, State, bool, error)
 	LoadRowsTx(ctx context.Context, tx *sql.Tx, filter Filter) ([]Row, State, bool, error)
+	RepairHourlyIdentity(ctx context.Context, options HourlyIdentityRepairOptions) (HourlyIdentityRepairResult, error)
 }
 
 type State struct {

@@ -118,6 +118,14 @@
   transform: none;
 }
 
+.segmentButton:disabled,
+.segmentButton:disabled:hover {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: transparent;
+  color: color-mix(in srgb, var(--usage-muted) 84%, var(--usage-text));
+}
+
 .segmentButtonActive,
 .segmentButtonActive:hover {
   border-left-color: transparent;
@@ -654,6 +662,11 @@
       border-radius: 3px;
       background: transparent !important;
     }
+  }
+
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .metricChipActive {
@@ -1264,6 +1277,12 @@
   font: inherit;
   font-weight: 800;
   cursor: pointer;
+
+  &:disabled {
+    color: var(--usage-muted);
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
 }
 
 .monoCell {

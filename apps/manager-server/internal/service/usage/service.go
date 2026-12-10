@@ -42,6 +42,7 @@ type Service struct {
 	importSessions         *importSessionManager
 	archive                *archiveManager
 	archiveJobs            *archiveJobRunner
+	repairMu               sync.Mutex
 }
 
 const importBatchSize = 256

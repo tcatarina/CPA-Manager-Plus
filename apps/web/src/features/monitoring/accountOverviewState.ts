@@ -345,27 +345,33 @@ const getAccountSortValue = (row: MonitoringAccountRow, key: AccountSortKey) => 
 
 export const compareAccountRowsByDefault = (
   left: MonitoringAccountRow,
-  right: MonitoringAccountRow
+  right: MonitoringAccountRow,
+  pricingUnavailable = false
 ) =>
   right.lastSeenAt - left.lastSeenAt ||
   right.totalCalls - left.totalCalls ||
-  right.totalCost - left.totalCost ||
+  (pricingUnavailable ? 0 : right.totalCost - left.totalCost) ||
   left.account.localeCompare(right.account);
 
 export const sortAccountRows = (
   rows: MonitoringAccountRow[],
-  sortState: AccountSortState = DEFAULT_ACCOUNT_SORT
+  sortState: AccountSortState = DEFAULT_ACCOUNT_SORT,
+  options?: { pricingUnavailable?: boolean }
 ) => {
-  const directionFactor = sortState.direction === 'desc' ? -1 : 1;
+  const pricingUnavailable = Boolean(options?.pricingUnavailable);
+  const effectiveSortState =
+    pricingUnavailable && sortState.key === 'totalCost' ? DEFAULT_ACCOUNT_SORT : sortState;
+  const directionFactor = effectiveSortState.direction === 'desc' ? -1 : 1;
 
   return [...rows].sort((left, right) => {
     const valueDiff =
-      getAccountSortValue(left, sortState.key) - getAccountSortValue(right, sortState.key);
+      getAccountSortValue(left, effectiveSortState.key) -
+      getAccountSortValue(right, effectiveSortState.key);
     if (valueDiff !== 0) {
       return valueDiff * directionFactor;
     }
 
-    return compareAccountRowsByDefault(left, right);
+    return compareAccountRowsByDefault(left, right, pricingUnavailable);
   });
 };
 

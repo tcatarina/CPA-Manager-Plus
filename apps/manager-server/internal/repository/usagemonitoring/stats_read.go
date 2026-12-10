@@ -279,7 +279,7 @@ func mergeStoredAccountStats(
 	rows, err := tx.QueryContext(ctx, `select
 		account_snapshot,
 		auth_label_snapshot,
-		coalesce(nullif(auth_provider_snapshot, ''), provider, ''),
+		coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''),
 		coalesce(max(provider), ''),
 		coalesce(max(auth_provider_snapshot), ''),
 		coalesce(max(auth_account_id_snapshot), ''),
@@ -311,7 +311,7 @@ func mergeStoredAccountStats(
 	from usage_monitoring_account_daily_rollups_v1
 	where `+strings.Join(conditions, " and ")+`
 	group by account_snapshot, auth_label_snapshot,
-		coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index,
+		coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''), auth_account_id_snapshot, auth_index,
 		source_hash, model, billing_model, pricing_model,
 		context_threshold_tokens, service_tier`, args...)
 	if err != nil {
@@ -367,7 +367,7 @@ func mergeProjectedAccountStats(
 		select
 		coalesce(account_snapshot, ''),
 		coalesce(auth_label_snapshot, ''),
-		coalesce(nullif(auth_provider_snapshot, ''), provider, ''),
+		coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''),
 		coalesce(max(provider), ''),
 		coalesce(max(auth_provider_snapshot), ''),
 		coalesce(max(auth_account_id_snapshot), ''),
@@ -398,7 +398,7 @@ func mergeProjectedAccountStats(
 		count(nullif(latency_ms, 0))
 	from banded_events
 	group by account_snapshot, auth_label_snapshot,
-		coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index,
+		coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''), auth_account_id_snapshot, auth_index,
 			source_hash, analytics_model, billing_model_value, pricing_model_value,
 		context_threshold_tokens_value, coalesce(service_tier, '')`
 	args = appendLongContextThresholdArgs(args)

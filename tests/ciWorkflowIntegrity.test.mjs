@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -91,15 +91,33 @@ describe('GitHub Actions workflow integrity', () => {
     expect(trigger).toContain('- edited');
   });
 
-  it('keeps Demo and Docs inside the stable required-check aggregate', () => {
+  it('keeps the Demo build inside the stable required-check aggregate', () => {
     const workflow = readWorkflow('pr-check.yml');
-    const demoJob = jobBlock(workflow, 'demo-docs');
+    const demoJob = jobBlock(workflow, 'demo');
     const requiredJob = jobBlock(workflow, 'required');
 
-    expect(demoJob).toContain('name: Demo and Docs');
-    expect(requiredJob).toContain('- demo-docs');
-    expect(requiredJob).toContain("DEMO_DOCS_RESULT: ${{ needs['demo-docs'].result }}");
-    expect(requiredJob).toContain('"Demo and Docs:${DEMO_DOCS_RESULT}"');
+    expect(demoJob).toContain('name: Demo');
+    expect(demoJob).toContain('npm --workspace apps/web run build:demo:bundle');
+    expect(demoJob).not.toContain('docs');
+    expect(requiredJob).toContain('\n      - demo\n');
+    expect(requiredJob).toContain("DEMO_RESULT: ${{ needs['demo'].result }}");
+    expect(requiredJob).toContain('"Demo:${DEMO_RESULT}"');
+  });
+
+  it('keeps the legacy Pages workflow as a static redirect deployment only', () => {
+    const workflow = readWorkflow('demo-pages.yml');
+    const buildJob = jobBlock(workflow, 'build');
+
+    expect(workflow).toContain('push:');
+    expect(workflow).toMatch(/branches:\s*\n\s+- main\n/);
+    expect(workflow).toContain('pages: write');
+    expect(workflow).toContain('id-token: write');
+    expect(workflow).toMatch(/concurrency:\s*\n\s+group: pages\s*\n\s+cancel-in-progress: false/);
+    expect(buildJob).toContain('cp -R bin/pages-redirect/. dist/pages/');
+    expect(buildJob).not.toContain('npm ci');
+    expect(buildJob).not.toContain('build:demo');
+    expect(buildJob).not.toContain('docs:build');
+    expect(workflow).not.toContain('apps/docs');
   });
 
   it('omits dependency scans while retaining applicable test and build gates', () => {
