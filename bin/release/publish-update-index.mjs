@@ -179,10 +179,11 @@ export async function publishUpdateIndex({
   const withdraw = env.WITHDRAW_RELEASE || '',
     restore = env.RESTORE_RELEASE || '';
   if (withdraw && restore) throw new Error('Choose withdraw or restore');
-  // This index serves the fork's 2.x clients and images. Upstream's embedded
-  // v2 betas (v2.0.0-beta.N) carry a different asset contract and never
-  // publish here, so only plain 2.x release tags qualify.
-  const isV1Tag = (tag) => /^v2\.\d+\.\d+$/.test(tag);
+  // This index serves the fork's 2.x clients and images, so — exactly as
+  // upstream does for its 1.x line — every 2.x tag qualifies, prereleases
+  // included; the channel logic sorts them out. Embedded v2 betas carry a
+  // different asset contract and are not published from this repository.
+  const isV1Tag = (tag) => /^v2\./.test(tag);
   for (const tag of [withdraw, restore].filter(Boolean)) {
     parseVersion(tag);
     if (!isV1Tag(tag)) throw new Error('Withdraw/restore requires a 2.x release tag');

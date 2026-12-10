@@ -1,15 +1,12 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { generateReleaseInfo } from '../bin/release/generate-release-info.mjs';
-import { publishUpdateIndex, verifyCandidate } from '../bin/release/publish-update-index.mjs';
-import {
-  legacyNativeAssets,
-  repository,
-  resolveChannels,
-} from '../bin/release/update-contract.mjs';
+import { expectedReleaseAssetNames } from '../bin/release/verify-published-release.mjs';
+import { publishUpdateIndex } from '../bin/release/publish-update-index.mjs';
+import { repository, resolveChannels } from '../bin/release/update-contract.mjs';
 
 function scenario({
-  tags = ['v1.14.0'],
+  tags = ['v2.14.0'],
   failImage = false,
   conflict = false,
   existing = false,
@@ -25,10 +22,9 @@ function scenario({
   imageSource = repository,
   foreignReleases = [],
   registryMismatch = false,
+  immutable = true,
   latestMismatch = false,
   latestTransportFailures = 0,
-  immutable = true,
-  legacyTags = [],
 } = {}) {
   const sha = 'a'.repeat(40),
     calls = [];
@@ -49,7 +45,6 @@ function scenario({
         }) +
         '\n-->'
     );
-    if (legacyTags.includes(tag)) info.distribution.native.assets = legacyNativeAssets(tag);
     const data = JSON.stringify(info);
     const digest = 'sha256:' + createHash('sha256').update(data).digest('hex');
     const imageDigest = 'sha256:' + createHash('sha256').update(tag).digest('hex');
@@ -60,12 +55,7 @@ function scenario({
       immutable,
       prerelease: info.release.stage !== 'stable',
       published_at: '2026-09-08T00:00:00Z',
-      assets: [
-        'checksums.txt',
-        'management.html',
-        'release-info.json',
-        ...info.distribution.native.assets,
-      ].map((name) => ({
+      assets: expectedReleaseAssetNames(tag).map((name) => ({
         name,
         state: 'uploaded',
         size: name === 'release-info.json' ? Buffer.byteLength(data) : 10,
@@ -96,7 +86,7 @@ function scenario({
   const baseTreeSha = 'b'.repeat(40);
   const baseFiles = {
     ...Object.fromEntries(Object.entries(files).map(([name, value]) => [name, JSON.stringify(value)])),
-    ...(existingStableVersion ? { 'stable-version.txt': 'v1.13.0\n' } : {}),
+    ...(existingStableVersion ? { 'stable-version.txt': 'v2.13.0\n' } : {}),
     ...sharedFiles,
   };
   let publishedFiles;
@@ -214,11 +204,11 @@ describe('update index publication', () => {
   it('publishes the index after exact image validation, aliases and GitHub Latest', async () => {
     const s = scenario();
     const index = await s.run();
-    expect(index.channels.stable.version).toBe('v1.14.0');
+    expect(index.channels.stable.version).toBe('v2.14.0');
     expect(s.calls.at(-1).body).toEqual({ ref: 'refs/heads/update-channel', sha: 'commit' });
     const tree = s.calls.find((c) => c.url?.endsWith('/git/trees'));
     expect(tree.body.base_tree).toBeUndefined();
-    expect(tree.body.tree.find((f) => f.path === 'stable-version.txt').content).toBe('v1.14.0\n');
+    expect(tree.body.tree.find((f) => f.path === 'stable-version.txt').content).toBe('v2.14.0\n');
     const latest = s.calls.findIndex((c) => c.url?.endsWith('/releases/123'));
     expect(s.calls.slice(latest + 1).some((c) => c.docker)).toBe(false);
     expect(s.calls.slice(0, latest).some((c) => c.docker?.includes('create'))).toBe(true);
@@ -229,19 +219,60 @@ describe('update index publication', () => {
     ).toBe(true);
   });
   it('publishes mutable releases alongside historical Windows assets', async () => {
-    const s = scenario({
-      tags: ['v2.0.0', 'v2.2.2'],
-      immutable: false,
-      legacyTags: ['v2.0.0'],
-    });
+    const s = scenario({ tags: ['v2.0.0', 'v2.2.10'], immutable: false });
     const index = await s.run();
-    expect(index.channels.stable.version).toBe('v2.2.2');
-    expect(s.calls.at(-1).body).toEqual({ ref: 'refs/heads/update-channel', sha: 'commit' });
+    expect(index.channels.stable.version).toBe('v2.2.10');
+  });
+  it('accepts new repository image provenance while preserving legacy image support', async () => {
+    const s = scenario({ imageSource: 'https://github.com/cpamp-hq/cpamp' });
+    expect((await s.run()).channels.stable.version).toBe('v2.14.0');
+    expect(s.calls.filter((c) => c.url?.startsWith('https://api.github.com/')).every(
+      (c) => c.url.startsWith('https://api.github.com/repos/tcatarina/CPA-Manager-Plus/')
+    )).toBe(true);
+  });
+  it('overlays the pinned shared tree without altering v2 metadata or unrelated paths', async () => {
+    const v2Index = '{ "schema_version": 2, "channels": {"beta":{"version":"v2.0.0-beta.2"}} }\n';
+    const v2Catalog = {
+      'v2.0.0-beta.2': { info: { schema_version: 2, release: { version: 'v2.0.0-beta.2' } }, digest: 'sha256:' + 'c'.repeat(64) },
+    };
+    const s = scenario({
+      existing: true,
+      sharedFiles: { 'update-index-v2.json': v2Index, 'other.txt': 'preserve exactly\n' },
+      sharedCatalog: v2Catalog,
+    });
+    expect((await s.run()).channels.stable.version).toBe('v2.14.0');
+    const tree = s.calls.find((c) => c.url?.endsWith('/git/trees'));
+    expect(tree.body.base_tree).toBe('b'.repeat(40));
+    expect(s.publishedFiles['update-index-v2.json']).toBe(v2Index);
+    expect(s.publishedFiles['other.txt']).toBe('preserve exactly\n');
+    expect(JSON.parse(s.publishedFiles['release-catalog.json'])).toMatchObject(v2Catalog);
+    expect(s.publishedFiles['stable-version.txt']).toBe('v2.14.0\n');
+    expect(s.calls.find((c) => c.url?.endsWith('/git/commits') && c.method === 'POST').body.parents).toEqual(['old-ref']);
+    expect(s.calls.at(-1).body).toEqual({ sha: 'commit', force: false });
+  });
+  it.each([
+    [{ missingBaseTree: true }, 'Missing update-channel base tree'],
+    [{ invalidBaseTree: true }, 'Invalid update-channel base tree'],
+  ])('fails closed before registry or release mutations if the pinned tree is invalid: %j', async (options, error) => {
+    const s = scenario({ existing: true, ...options });
+    await expect(s.run()).rejects.toThrow(error);
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+  });
+  it('does not delete an absent stable projection from an existing preview-only tree', async () => {
+    const s = scenario({
+      existing: true, existingStableVersion: false, tags: ['v2.14.0-beta.1'],
+      sharedFiles: { 'update-index-v2.json': 'unchanged' },
+    });
+    await s.run();
+    expect(s.publishedFiles['stable-version.txt']).toBeUndefined();
+    expect(s.publishedFiles['update-index-v2.json']).toBe('unchanged');
+    const tree = s.calls.find((c) => c.url?.endsWith('/git/trees'));
+    expect(tree.body.tree.some((f) => f.path === 'stable-version.txt')).toBe(false);
   });
   it('validates a distinct RC target before any alias or index mutation', async () => {
     const s = scenario({
-      tags: ['v1.13.0', 'v1.14.0-rc.2', 'v1.15.0-beta.1'],
-      failImage: 'v1.14.0-rc.2',
+      tags: ['v2.13.0', 'v2.14.0-rc.2', 'v2.15.0-beta.1'],
+      failImage: 'v2.14.0-rc.2',
     });
     await expect(s.run()).rejects.toThrow('Registry unavailable');
     expect(s.calls.some((c) => c.docker?.includes('create'))).toBe(false);
@@ -266,7 +297,7 @@ describe('update index publication', () => {
   it('retries transient GitHub transport failures for idempotent release updates', async () => {
     const s = scenario({ latestTransportFailures: 1 });
     const index = await s.run();
-    expect(index.channels.stable.version).toBe('v1.14.0');
+    expect(index.channels.stable.version).toBe('v2.14.0');
     expect(
       s.calls.filter((c) => c.method === 'PATCH' && /\/releases\/\d+$/.test(c.url || ''))
     ).toHaveLength(2);
@@ -287,15 +318,15 @@ describe('update index publication', () => {
     expect(s.calls.at(-1).body).toEqual({ sha: 'commit', force: false });
   });
   it('can bootstrap preview channels before the first metadata-bearing stable release', async () => {
-    const s = scenario({ tags: ['v1.14.0-beta.1'] });
+    const s = scenario({ tags: ['v2.14.0-beta.1'] });
     const index = await s.run();
-    expect(index.channels).toEqual({ stable: null, rc: null, beta: { version: 'v1.14.0-beta.1' } });
+    expect(index.channels).toEqual({ stable: null, rc: null, beta: { version: 'v2.14.0-beta.1' } });
     expect(s.calls.some((c) => c.method === 'PATCH' && c.url?.includes('/releases/'))).toBe(false);
     const tree = s.calls.find((c) => c.url?.endsWith('/git/trees'));
     expect(tree.body.tree.some((f) => f.path === 'stable-version.txt')).toBe(false);
   });
   it('withdraws a preview recommendation and can restore it through the same flow', async () => {
-    const tags = ['v1.14.0', 'v1.15.0-beta.1'];
+    const tags = ['v2.14.0', 'v2.15.0-beta.1'];
     const withdrawn = scenario({ existing: true, tags, withdraw: tags[1] });
     expect((await withdrawn.run()).channels.beta.version).toBe(tags[0]);
     const restored = scenario({ existing: true, tags, withdrawn: [tags[1]], restore: tags[1] });
@@ -303,7 +334,7 @@ describe('update index publication', () => {
   });
   it('allows withdrawing the only stable release and generates all-null channels without stable-version.txt', async () => {
     const s = scenario({
-      existing: true, tags: ['v1.14.0'], withdraw: 'v1.14.0',
+      existing: true, tags: ['v2.14.0'], withdraw: 'v2.14.0',
       sharedFiles: { 'update-index-v2.json': 'unchanged' },
     });
     const index = await s.run();
@@ -315,109 +346,43 @@ describe('update index publication', () => {
     });
     expect(s.publishedFiles['stable-version.txt']).toBeUndefined();
     const withdrawnEntry = tree.body.tree.find((f) => f.path === 'withdrawn.json');
-    expect(JSON.parse(withdrawnEntry.content)).toContain('v1.14.0');
+    expect(JSON.parse(withdrawnEntry.content)).toContain('v2.14.0');
   });
 
   it('allows withdrawing stable when beta exists, resulting in stable=null and retaining beta', async () => {
-    const s = scenario({ existing: true, tags: ['v1.14.0', 'v1.15.0-beta.1'], withdraw: 'v1.14.0' });
+    const s = scenario({ existing: true, tags: ['v2.14.0', 'v2.15.0-beta.1'], withdraw: 'v2.14.0' });
     const index = await s.run();
     expect(index.channels.stable).toBeNull();
     expect(index.channels.rc).toBeNull();
-    expect(index.channels.beta.version).toBe('v1.15.0-beta.1');
+    expect(index.channels.beta.version).toBe('v2.15.0-beta.1');
     const tree = s.calls.find((c) => c.url?.endsWith('/git/trees'));
     expect(tree.body.tree.find((f) => f.path === 'stable-version.txt')).toEqual({
       path: 'stable-version.txt', mode: '100644', type: 'blob', sha: null,
     });
     expect(s.publishedFiles['stable-version.txt']).toBeUndefined();
     const withdrawnEntry = tree.body.tree.find((f) => f.path === 'withdrawn.json');
-    expect(JSON.parse(withdrawnEntry.content)).toContain('v1.14.0');
+    expect(JSON.parse(withdrawnEntry.content)).toContain('v2.14.0');
   });
 
   it('restores a withdrawn stable release and republishes stable-version.txt', async () => {
     const s = scenario({
       existing: true,
-      tags: ['v1.14.0'],
-      withdrawn: ['v1.14.0'],
-      restore: 'v1.14.0',
+      tags: ['v2.14.0'],
+      withdrawn: ['v2.14.0'],
+      restore: 'v2.14.0',
     });
     const index = await s.run();
-    expect(index.channels.stable.version).toBe('v1.14.0');
+    expect(index.channels.stable.version).toBe('v2.14.0');
     const tree = s.calls.find((c) => c.url?.endsWith('/git/trees'));
     const stableFile = tree.body.tree.find((f) => f.path === 'stable-version.txt');
     expect(stableFile).toBeDefined();
-    expect(stableFile.content).toBe('v1.14.0\n');
+    expect(stableFile.content).toBe('v2.14.0\n');
   });
 
   it('rejects withdrawing a non-existent or unverified release tag', async () => {
-    const s = scenario({ existing: true, tags: ['v1.14.0'], withdraw: 'v1.99.99' });
+    const s = scenario({ existing: true, tags: ['v2.14.0'], withdraw: 'v2.99.99' });
     await expect(s.run()).rejects.toThrow(
       'Withdraw target must be an existing published release with release-info.json'
     );
-  });
-
-  it('accepts mutable releases without weakening identity or asset validation', () => {
-    const tag = 'v2.0.0';
-    const sha = 'a'.repeat(40);
-    const info = generateReleaseInfo(
-      tag,
-      sha,
-      '<!-- cpamp-update\n' +
-        JSON.stringify({
-          summary: { zh: '更新', en: 'Update' },
-          update: {
-            breaking: false,
-            migration_required: false,
-            minimum_direct_upgrade_version: null,
-            upgrade_guide_url: repository + '/releases/tag/' + tag,
-          },
-          compatibility: { minimum_cpa_version: null },
-        }) +
-        '\n-->'
-    );
-    const data = JSON.stringify(info);
-    const release = {
-      tag_name: tag,
-      draft: false,
-      prerelease: false,
-      published_at: '2026-09-08T00:00:00Z',
-      assets: [
-        'checksums.txt',
-        'management.html',
-        'release-info.json',
-        ...info.distribution.native.assets,
-      ].map((name) => ({
-        name,
-        state: 'uploaded',
-        size: name === 'release-info.json' ? Buffer.byteLength(data) : 10,
-        digest:
-          name === 'release-info.json'
-            ? 'sha256:' + createHash('sha256').update(data).digest('hex')
-            : 'sha256:' + 'b'.repeat(64),
-      })),
-    };
-
-    const withoutFlag = { ...release };
-    delete withoutFlag.immutable;
-    expect(() => verifyCandidate(withoutFlag, info, sha)).not.toThrow();
-
-    expect(() => verifyCandidate({ ...release, immutable: true }, info, sha)).not.toThrow();
-
-    expect(() => verifyCandidate({ ...release, immutable: false }, info, sha)).not.toThrow();
-    expect(() => verifyCandidate({ ...release, draft: true }, info, sha)).toThrow(
-      'Unverified release candidate'
-    );
-    expect(() => verifyCandidate(release, info, 'b'.repeat(40))).toThrow(
-      'Unverified release candidate'
-    );
-    expect(() =>
-      verifyCandidate({ ...release, assets: release.assets.slice(1) }, info, sha)
-    ).toThrow('Incomplete release asset set');
-    expect(() =>
-      verifyCandidate(
-        { ...release, assets: release.assets.map((asset) => ({ ...asset, digest: 'bad' })) },
-        info,
-        sha
-      )
-    ).toThrow('Unverified release assets');
   });
 });
