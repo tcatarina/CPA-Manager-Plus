@@ -528,5 +528,49 @@
       }
     },
     "digest": "sha256:93dc26ee2f59f2b257126e8ceeeec2f8f4d29977eaaa2a993b284443617e8a93"
+  },
+  "v2.2.11": {
+    "info": {
+      "schema_version": 1,
+      "release": {
+        "version": "v2.2.11",
+        "stage": "stable",
+        "source_commit": "356834e2e566d281eb400c9f8cdb0e6b0a253e2f"
+      },
+      "content": {
+        "summary": {
+          "zh": "发布版本。",
+          "en": "Release build."
+        },
+        "notes": {
+          "zh": "https://github.com/tcatarina/CPA-Manager-Plus/blob/v2.2.11/docs/release-notes/v2.2.11-zh.md",
+          "en": "https://github.com/tcatarina/CPA-Manager-Plus/blob/v2.2.11/docs/release-notes/v2.2.11-en.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": null,
+        "upgrade_guide_url": "https://github.com/tcatarina/CPA-Manager-Plus/releases/tag/v2.2.11"
+      },
+      "distribution": {
+        "docker": {
+          "image": "tcatarina/cpa-manager-plus",
+          "version_tag": "v2.2.11"
+        },
+        "native": {
+          "assets": [
+            "cpa-manager-plus_v2.2.11_darwin_amd64.tar.gz",
+            "cpa-manager-plus_v2.2.11_darwin_arm64.tar.gz",
+            "cpa-manager-plus_v2.2.11_linux_amd64.tar.gz",
+            "cpa-manager-plus_v2.2.11_linux_arm64.tar.gz"
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": null
+      }
+    },
+    "digest": "sha256:44d2a64576aebb68c379e6615a04c1c36068865c24ed68226725b3804b95a5bf"
   }
 }
